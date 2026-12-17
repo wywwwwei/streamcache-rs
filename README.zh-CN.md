@@ -15,29 +15,29 @@
    │  GET http://127.0.0.1:<port>/v1/<session_token>/<b64url(origin_url)>/<filename.ext>
    │  Range: bytes=...
    ▼
-ktvc-proxy (tokio + hyper 1.x)
+streamcache-proxy (tokio + hyper 1.x)
    ├─ 路由与会话 Token 校验（非开放代理）
    ├─ HLS (.m3u8/.m3u) → 拉取/缓存点播清单 → 改写所有子 URI 为代理 URL → 200 OK
-   └─ 普通音视频 / TS / fMP4 → ktvc-engine (Reader + SourceManager)
-                                 ├─ ktvc-cache: 稀疏 <offset>.seg 文件、原子 JSON 元数据、LRU 淘汰
-                                 ├─ ktvc-core:  RangeSet 区间代数、File/Network 源规划器
+   └─ 普通音视频 / TS / fMP4 → streamcache-engine (Reader + SourceManager)
+                                 ├─ streamcache-cache: 稀疏 <offset>.seg 文件、原子 JSON 元数据、LRU 淘汰
+                                 ├─ streamcache-core:  RangeSet 区间代数、File/Network 源规划器
                                  └─ 可插拔 Transport trait:
                                       ├─ iOS:     URLSessionTransport（经 UniFFI 注入）
                                       ├─ Android: OkHttpTransport（经 UniFFI 注入）
-                                      └─ CLI/测试: ktvc-transport-http (reqwest)
+                                      └─ CLI/测试: streamcache-transport-http (reqwest)
 ```
 
 ### Workspace Crate 分层
 
 | Crate | 职责 |
 |---|---|
-| `ktvc-core` | 纯逻辑核心：`ByteRange`、`RangeSet`、`SourcePlan`、代理路由编码、HLS 解析/改写、`Transport` trait、`Config`、`KtvError`；零 HTTP Server 与平台依赖。 |
-| `ktvc-cache` | 稀疏 `<offset>.seg` 分片落盘（`pwrite`/`pread`）、原子元数据持久化、崩溃恢复与损坏隔离、LRU 淘汰、可选 `complete.data` 合并。 |
-| `ktvc-engine` | `CacheEngine`、`Reader`、有界通道背压（`FlowControl::{Continue, Pause}`）、顺序拼接与预取、普通资源与 HLS VOD 预加载。 |
-| `ktvc-proxy` | 基于 `tokio` + `hyper 1.x` 的本地 HTTP/1.1 代理：延迟响应头、hop-by-hop 头过滤、流式 `Body`、客户端断开即取消上游。 |
-| `ktvc-uniffi` | UniFFI 跨语言门面（`KtvHttpCache`、`TransportCallback`、`LoaderHandleFfi`），入口 `catch_unwind` 防止 panic 跨 FFI。 |
-| `ktvc-transport-http` | 可选 `reqwest` `Transport`，用于 CLI、桌面端与集成测试。 |
-| `ktvc-cli` | 命令行工具：启动本地代理、生成代理 URL、缓存检查/清理、HLS 改写测试、`bench-origin` 压测源站。 |
+| `streamcache-core` | 纯逻辑核心：`ByteRange`、`RangeSet`、`SourcePlan`、代理路由编码、HLS 解析/改写、`Transport` trait、`Config`、`StreamCacheError`；零 HTTP Server 与平台依赖。 |
+| `streamcache-cache` | 稀疏 `<offset>.seg` 分片落盘（`pwrite`/`pread`）、原子元数据持久化、崩溃恢复与损坏隔离、LRU 淘汰、可选 `complete.data` 合并。 |
+| `streamcache-engine` | `CacheEngine`、`Reader`、有界通道背压（`FlowControl::{Continue, Pause}`）、顺序拼接与预取、普通资源与 HLS VOD 预加载。 |
+| `streamcache-proxy` | 基于 `tokio` + `hyper 1.x` 的本地 HTTP/1.1 代理：延迟响应头、hop-by-hop 头过滤、流式 `Body`、客户端断开即取消上游。 |
+| `streamcache-uniffi` | UniFFI 跨语言门面（`StreamCacheEngine`、`TransportCallback`、`LoaderHandleFfi`），入口 `catch_unwind` 防止 panic 跨 FFI。 |
+| `streamcache-transport-http` | 可选 `reqwest` `Transport`，用于 CLI、桌面端与集成测试。 |
+| `streamcache-cli` | 命令行工具：启动本地代理、生成代理 URL、缓存检查/清理、HLS 改写测试、`bench-origin` 压测源站。 |
 
 ---
 
@@ -56,7 +56,7 @@ ktvc-proxy (tokio + hyper 1.x)
 5. **AirPlay / 局域网投屏（带 Token 安全保护）**
    - 支持 `BindHost::Lan`（`0.0.0.0`）监听，配合每会话 128-bit 随机 Token（`/v1/<token>/...`），拒绝未授权局域网请求（返回 `403`）。
 6. **桌面端 / CLI 调试与性能基准测试**
-   - 直接用 `ktvc-cli serve` 配合 VLC / mpv / `ffplay` 调试，或用 `ktvc-cli bench-origin` 搭建可控延迟与 Range 的本地压测源站。
+   - 直接用 `streamcache-cli serve` 配合 VLC / mpv / `ffplay` 调试，或用 `streamcache-cli bench-origin` 搭建可控延迟与 Range 的本地压测源站。
 
 ### 不建议使用的场景
 
@@ -74,18 +74,18 @@ ktvc-proxy (tokio + hyper 1.x)
 cargo test --workspace
 
 # 2. 启动本地测试源站（支持 Range、HLS、延迟模拟）
-cargo run -p ktvc-cli -- bench-origin --dir ./fixtures --port 9000 --latency-ms 50
+cargo run -p streamcache-cli -- bench-origin --dir ./fixtures --port 9000 --latency-ms 50
 
 # 3. 另起终端启动本地缓存代理
-cargo run -p ktvc-cli -- serve --port 8080 --token devtoken --cache-dir /tmp/ktvc-cache
+cargo run -p streamcache-cli -- serve --port 8080 --token devtoken --cache-dir /tmp/streamcache-cache
 
 # 4. 生成代理 URL 并请求（首次回源并落盘，第二次同范围零回源）
-PROXY_URL=$(cargo run -p ktvc-cli -- proxy-url --base http://127.0.0.1:8080 --token devtoken http://127.0.0.1:9000/sample.mp4)
+PROXY_URL=$(cargo run -p streamcache-cli -- proxy-url --base http://127.0.0.1:8080 --token devtoken http://127.0.0.1:9000/sample.mp4)
 curl -i -H "Range: bytes=0-1023" "$PROXY_URL"
 
 # 5. 查看或清理磁盘缓存
-cargo run -p ktvc-cli -- --cache-dir /tmp/ktvc-cache cache list
-cargo run -p ktvc-cli -- --cache-dir /tmp/ktvc-cache cache delete-all
+cargo run -p streamcache-cli -- --cache-dir /tmp/streamcache-cache cache list
+cargo run -p streamcache-cli -- --cache-dir /tmp/streamcache-cache cache delete-all
 ```
 
 ---
@@ -94,23 +94,23 @@ cargo run -p ktvc-cli -- --cache-dir /tmp/ktvc-cache cache delete-all
 
 ### iOS（Swift + `AVPlayer`）
 
-构建 `KTVCore.xcframework` 与 Swift 绑定：
+构建 `StreamCacheCore.xcframework` 与 Swift 绑定：
 
 ```bash
 ./scripts/build-ios-xcframework.sh
 ```
 
-在 App 中引入 `bindings/ios/KTVCacheKit`：
+在 App 中引入 `bindings/ios/StreamCacheKit`：
 
 ```swift
 import AVFoundation
-import KTVCacheKit
+import StreamCacheKit
 
-try KTVHTTPCache.shared.configure(maxCacheBytes: 500 * 1024 * 1024)
-try KTVHTTPCache.shared.startProxy()
+try StreamCache.shared.configure(maxCacheBytes: 500 * 1024 * 1024)
+try StreamCache.shared.startProxy()
 
 let originalURL = URL(string: "https://cdn.example.com/hls/master.m3u8")!
-let proxyURL = try KTVHTTPCache.shared.proxyURL(withOriginalURL: originalURL)
+let proxyURL = try StreamCache.shared.proxyURL(withOriginalURL: originalURL)
 let player = AVPlayer(url: proxyURL)
 player.play()
 ```
@@ -123,13 +123,13 @@ player.play()
 ./scripts/build-android-aar.sh
 ```
 
-在 App 中引入 `bindings/android/ktvc-kit`：
+在 App 中引入 `bindings/android/streamcache-kit`：
 
 ```kotlin
-KTVHTTPCache.configure(cacheDir = File(cacheDir, "ktvc"), maxCacheBytes = 500L * 1024 * 1024)
-KTVHTTPCache.startProxy()
+StreamCache.configure(cacheDir = File(cacheDir, "streamcache"), maxCacheBytes = 500L * 1024 * 1024)
+StreamCache.startProxy()
 
-val proxyUrl = KTVHTTPCache.proxyUrl("https://cdn.example.com/video.mp4")
+val proxyUrl = StreamCache.proxyUrl("https://cdn.example.com/video.mp4")
 exoPlayer.setMediaItem(MediaItem.fromUri(proxyUrl))
 exoPlayer.prepare()
 exoPlayer.play()
@@ -157,7 +157,7 @@ exoPlayer.play()
 
 ## 已知限制
 
-- **移动端生产环境需注入平台 `Transport`**：iOS 应使用 `URLSessionTransport`，Android 应使用 `OkHttpTransport`，不建议在移动端生产环境直接用 `ktvc-transport-http`。
+- **移动端生产环境需注入平台 `Transport`**：iOS 应使用 `URLSessionTransport`，Android 应使用 `OkHttpTransport`，不建议在移动端生产环境直接用 `streamcache-transport-http`。
 - **不支持 DRM**：v1 不处理 FairPlay / Widevine 解密或 License 代理。
 - **不托管系统后台下载**：iOS `URLSessionConfiguration.background` 与 Android `WorkManager` 由宿主 App 自行编排。
 - **协议与路由细节**：见 [docs/PROTOCOL.md](docs/PROTOCOL.md)。
@@ -175,7 +175,7 @@ exoPlayer.play()
 
 1. **洁净室重写声明**：`streamcache-rs` 在架构设计与公开缓存语义上参考了 [ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache)（MIT 协议），但**未复制任何**原版 `KTVHTTPCache`、`CocoaHTTPServer` 或 `CocoaAsyncSocket` 的源码或头文件。
 2. **宽松协议的 Rust 核心依赖**：`tokio`、`hyper`、`serde`、`bytes`、`url`、`sha2`、`base64`、`parking_lot`、`thiserror`、`tracing`、`reqwest`、`clap` 均为宽松开源协议（MIT / Apache-2.0 / BSD-3-Clause / ISC），可安全用于商业闭源 App。
-3. **UniFFI（`MPL-2.0`）合规注意**：`ktvc-uniffi` 依赖 Mozilla 的 `uniffi`（**MPL-2.0** 文件级弱传染协议）：
+3. **UniFFI（`MPL-2.0`）合规注意**：`streamcache-uniffi` 依赖 Mozilla 的 `uniffi`（**MPL-2.0** 文件级弱传染协议）：
    - 未修改 `uniffi` 源码直接作为依赖链接到 MIT/Apache-2.0 或闭源商业 App 中是完全允许的，**不会传染你自己的业务代码**。
    - 若直接修改了 `uniffi` 自身的文件，则对这些修改文件需保持 MPL-2.0 开源。
-   - 分发编译产物（`KTVCore.xcframework` / Android `.aar` / `.so`）时，请一并附带本仓库的 [NOTICE](NOTICE) 文件及 `uniffi` 的 MPL-2.0 版权声明。
+   - 分发编译产物（`StreamCacheCore.xcframework` / Android `.aar` / `.so`）时，请一并附带本仓库的 [NOTICE](NOTICE) 文件及 `uniffi` 的 MPL-2.0 版权声明。

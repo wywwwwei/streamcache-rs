@@ -1,0 +1,28 @@
+[package]
+name = "streamcache-uniffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "UniFFI bindings exposing streamcache-rs to Swift (iOS/macOS) and Kotlin (Android)"
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+name = "streamcache_uniffi"
+
+[dependencies]
+bytes.workspace = true
+streamcache-core.workspace = true
+streamcache-engine.workspace = true
+streamcache-proxy.workspace = true
+parking_lot.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uniffi.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

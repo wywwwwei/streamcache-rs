@@ -4,14 +4,14 @@ use std::sync::Arc;
 use libfuzzer_sys::fuzz_target;
 
 struct NoopCb;
-impl ktvc_uniffi::TransportCallback for NoopCb {
-    fn start_request(&self, _id: u64, _req: ktvc_uniffi::UpstreamRequestFfi) {}
+impl streamcache_uniffi::TransportCallback for NoopCb {
+    fn start_request(&self, _id: u64, _req: streamcache_uniffi::UpstreamRequestFfi) {}
     fn cancel_request(&self, _id: u64) {}
     fn resume_request(&self, _id: u64) {}
 }
 
 fuzz_target!(|data: &[u8]| {
-    let bridge = ktvc_uniffi::FfiTransportBridge::new(Arc::new(NoopCb));
+    let bridge = streamcache_uniffi::FfiTransportBridge::new(Arc::new(NoopCb));
     for chunk in data.chunks(4) {
         if chunk.len() < 2 {
             continue;

@@ -31,5 +31,5 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p ktvc-uniffi --target aarch64-apple-ios
-      - run: cargo build --release -p ktvc-uniffi --target aarch64-apple-ios-sim
+      - run: cargo build --release -p streamcache-uniffi --target aarch64-apple-ios
+      - run: cargo build --release -p streamcache-uniffi --target aarch64-apple-ios-sim

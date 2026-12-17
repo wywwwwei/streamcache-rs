@@ -1,0 +1,23 @@
+[package]
+name = "streamcache-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Source manager, backpressure reader, HLS fetcher, and preloader engine for streamcache-rs"
+
+[dependencies]
+bytes.workspace = true
+streamcache-cache.workspace = true
+streamcache-core.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true

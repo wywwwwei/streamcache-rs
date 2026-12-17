@@ -2,11 +2,11 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-KIT_DIR="${ROOT_DIR}/bindings/android/ktvc-kit"
+KIT_DIR="${ROOT_DIR}/bindings/android/streamcache-kit"
 JNI_DIR="${KIT_DIR}/src/main/jniLibs"
 KT_OUT="${KIT_DIR}/src/main/kotlin"
 
-echo "==> Building ktvc-uniffi JNI libraries with 16KB page alignment (Android 15+)..."
+echo "==> Building streamcache-uniffi JNI libraries with 16KB page alignment (Android 15+)..."
 export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 
 cargo ndk \
@@ -15,17 +15,17 @@ cargo ndk \
   -t x86_64 \
   -t x86 \
   -o "${JNI_DIR}" \
-  build --release -p ktvc-uniffi
+  build --release -p streamcache-uniffi
 
 echo "==> Generating Kotlin UniFFI bindings..."
-cargo build --release -p ktvc-uniffi
+cargo build --release -p streamcache-uniffi
 LIB_EXT="so"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   LIB_EXT="dylib"
 fi
 
 uniffi-bindgen generate \
-  --library "${ROOT_DIR}/target/release/libktvc_uniffi.${LIB_EXT}" \
+  --library "${ROOT_DIR}/target/release/libstreamcache_uniffi.${LIB_EXT}" \
   --language kotlin \
   --out-dir "${KT_OUT}"
 

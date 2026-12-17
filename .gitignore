@@ -7,9 +7,9 @@
 .DS_Store
 .idea/
 .vscode/
-bindings/ios/KTVCacheKit/.build/
-bindings/ios/KTVCacheKit/.swiftpm/
-bindings/ios/KTVCacheKit/KTVCore.xcframework/
+bindings/ios/StreamCacheKit/.build/
+bindings/ios/StreamCacheKit/.swiftpm/
+bindings/ios/StreamCacheKit/StreamCacheCore.xcframework/
 bindings/android/**/.gradle/
 bindings/android/**/build/
 demos/ios-demo/.build/

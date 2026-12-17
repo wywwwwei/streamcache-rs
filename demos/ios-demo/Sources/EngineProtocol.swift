@@ -1,6 +1,6 @@
 import AVFoundation
 import Foundation
-import KTVCacheKit
+import StreamCacheKit
 
 /// Common benchmark interface shared by `RustEngine`, `LegacyEngine` (CocoaPods
 /// ChangbaDevs/KTVHTTPCache), and `DirectEngine` (uncached AVPlayer baseline).
@@ -14,10 +14,10 @@ public protocol CacheEngineProtocol {
     func cacheBytes() -> UInt64
 }
 
-/// Rust-backed engine using `KTVCacheKit` + `URLSessionTransport`.
+/// Rust-backed engine using `StreamCacheKit` + `URLSessionTransport`.
 public final class RustCacheEngine: CacheEngineProtocol {
-    public let name = "ktvhttpcache-rs"
-    private let cache = KTVHTTPCache()
+    public let name = "streamcache-rs"
+    private let cache = StreamCache()
 
     public init() {}
 

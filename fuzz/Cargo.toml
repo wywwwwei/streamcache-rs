@@ -1,5 +1,5 @@
 [package]
-name = "ktvc-fuzz"
+name = "streamcache-fuzz"
 version = "0.0.0"
 publish = false
 edition = "2021"
@@ -9,8 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-ktvc-core = { path = "../crates/ktvc-core" }
-ktvc-uniffi = { path = "../crates/ktvc-uniffi" }
+streamcache-core = { path = "../crates/streamcache-core" }
+streamcache-uniffi = { path = "../crates/streamcache-uniffi" }
 serde_json = "1.0"
 url = "2.5"
 

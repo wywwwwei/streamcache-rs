@@ -1,13 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/ktvc-core",
-    "crates/ktvc-cache",
-    "crates/ktvc-engine",
-    "crates/ktvc-proxy",
-    "crates/ktvc-transport-http",
-    "crates/ktvc-uniffi",
-    "crates/ktvc-cli",
+    "crates/streamcache-core",
+    "crates/streamcache-cache",
+    "crates/streamcache-engine",
+    "crates/streamcache-proxy",
+    "crates/streamcache-transport-http",
+    "crates/streamcache-uniffi",
+    "crates/streamcache-cli",
 ]
 exclude = ["fuzz"]
 
@@ -20,11 +20,11 @@ authors = ["streamcache-rs contributors"]
 repository = "https://github.com/wywwwwei/streamcache-rs"
 
 [workspace.dependencies]
-ktvc-core = { path = "crates/ktvc-core" }
-ktvc-cache = { path = "crates/ktvc-cache" }
-ktvc-engine = { path = "crates/ktvc-engine" }
-ktvc-proxy = { path = "crates/ktvc-proxy" }
-ktvc-transport-http = { path = "crates/ktvc-transport-http" }
+streamcache-core = { path = "crates/streamcache-core" }
+streamcache-cache = { path = "crates/streamcache-cache" }
+streamcache-engine = { path = "crates/streamcache-engine" }
+streamcache-proxy = { path = "crates/streamcache-proxy" }
+streamcache-transport-http = { path = "crates/streamcache-transport-http" }
 
 bytes = "1.9"
 url = "2.5"

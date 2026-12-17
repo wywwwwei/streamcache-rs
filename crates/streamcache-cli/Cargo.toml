@@ -1,0 +1,26 @@
+[package]
+name = "streamcache-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI for running the local streamcache-rs proxy, inspecting cache, rewriting HLS, and serving a benchmark origin"
+
+[dependencies]
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+streamcache-cache.workspace = true
+streamcache-core.workspace = true
+streamcache-engine.workspace = true
+streamcache-proxy.workspace = true
+streamcache-transport-http.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true

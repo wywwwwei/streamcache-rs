@@ -2,5 +2,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let _ = serde_json::from_slice::<ktvc_core::UnitMeta>(data);
+    let _ = serde_json::from_slice::<streamcache_core::UnitMeta>(data);
 });

@@ -9,7 +9,7 @@ http://<host>:<port>/v1/<session_token>/<base64url_no_pad(original_url)>/<saniti
 - `session_token`: 128-bit random hex string generated per `ProxyServer::start` (or configured explicitly). Mismatched tokens receive `403 Forbidden`.
 - `base64url_no_pad(original_url)`: RFC 4648 URL-safe Base64 without padding. Only `http://` and `https://` schemes are accepted.
 - `sanitized_filename`: Last path segment of `original_url` filtered to `[A-Za-z0-9._-]`, truncated to at most 64 characters while preserving the extension (e.g., `.mp4`, `.m3u8`, `.ts`) so `AVPlayer` and `ExoPlayer` can infer container formats. Defaults to `resource`.
-- Health check: `GET /__ktv_ping__` returns `204 No Content` without requiring a token.
+- Health check: `GET /__sc_ping__` returns `204 No Content` without requiring a token.
 - All other paths return `404 Not Found`. Non-`GET`/`HEAD` methods return `405 Method Not Allowed`.
 
 ## 2. On-Disk Cache Layout

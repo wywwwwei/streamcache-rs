@@ -15,29 +15,29 @@ Player (AVPlayer / Media3 ExoPlayer / VLC / curl)
    │  GET http://127.0.0.1:<port>/v1/<session_token>/<b64url(origin_url)>/<filename.ext>
    │  Range: bytes=...
    ▼
-ktvc-proxy (tokio + hyper 1.x)
+streamcache-proxy (tokio + hyper 1.x)
    ├─ Route & session-token validation (not an open proxy)
    ├─ HLS (.m3u8/.m3u) → fetch/cache VOD playlist → rewrite all child URIs → 200 OK
-   └─ Progressive / TS / fMP4 → ktvc-engine (Reader + SourceManager)
-                                   ├─ ktvc-cache: sparse <offset>.seg files, atomic JSON meta, LRU
-                                   ├─ ktvc-core:  RangeSet algebra, File/Network source planner
+   └─ Progressive / TS / fMP4 → streamcache-engine (Reader + SourceManager)
+                                   ├─ streamcache-cache: sparse <offset>.seg files, atomic JSON meta, LRU
+                                   ├─ streamcache-core:  RangeSet algebra, File/Network source planner
                                    └─ Pluggable Transport trait:
                                         ├─ iOS:     URLSessionTransport (via UniFFI)
                                         ├─ Android: OkHttpTransport (via UniFFI)
-                                        └─ CLI/Dev: ktvc-transport-http (reqwest)
+                                        └─ CLI/Dev: streamcache-transport-http (reqwest)
 ```
 
 ### Workspace Crates
 
 | Crate | Purpose |
 |---|---|
-| `ktvc-core` | Pure logic: `ByteRange`, `RangeSet`, `SourcePlan`, proxy routing, HLS parser/rewriter, `Transport` trait, `Config`, `KtvError`. Zero HTTP server or platform dependencies. |
-| `ktvc-cache` | Sparse `<offset>.seg` disk storage (`pwrite`/`pread`), atomic metadata persistence, crash recovery & quarantine, LRU eviction, optional `complete.data` assembly. |
-| `ktvc-engine` | `CacheEngine`, `Reader`, bounded-channel backpressure (`FlowControl::{Continue, Pause}`), prefetching, progressive & HLS VOD preloading. |
-| `ktvc-proxy` | Local `tokio` + `hyper 1.x` HTTP/1.1 proxy with deferred response headers, hop-by-hop filtering, streaming `Body`, and cancel-on-drop. |
-| `ktvc-uniffi` | UniFFI facade (`KtvHttpCache`, `TransportCallback`, `LoaderHandleFfi`) with `catch_unwind` FFI safety. |
-| `ktvc-transport-http` | Optional `reqwest` `Transport` for CLI, desktop, and integration tests. |
-| `ktvc-cli` | Local proxy runner, URL generator, cache inspector, HLS rewriter, and `bench-origin` test server. |
+| `streamcache-core` | Pure logic: `ByteRange`, `RangeSet`, `SourcePlan`, proxy routing, HLS parser/rewriter, `Transport` trait, `Config`, `StreamCacheError`. Zero HTTP server or platform dependencies. |
+| `streamcache-cache` | Sparse `<offset>.seg` disk storage (`pwrite`/`pread`), atomic metadata persistence, crash recovery & quarantine, LRU eviction, optional `complete.data` assembly. |
+| `streamcache-engine` | `CacheEngine`, `Reader`, bounded-channel backpressure (`FlowControl::{Continue, Pause}`), prefetching, progressive & HLS VOD preloading. |
+| `streamcache-proxy` | Local `tokio` + `hyper 1.x` HTTP/1.1 proxy with deferred response headers, hop-by-hop filtering, streaming `Body`, and cancel-on-drop. |
+| `streamcache-uniffi` | UniFFI facade (`StreamCacheEngine`, `TransportCallback`, `LoaderHandleFfi`) with `catch_unwind` FFI safety. |
+| `streamcache-transport-http` | Optional `reqwest` `Transport` for CLI, desktop, and integration tests. |
+| `streamcache-cli` | Local proxy runner, URL generator, cache inspector, HLS rewriter, and `bench-origin` test server. |
 
 ---
 
@@ -56,7 +56,7 @@ ktvc-proxy (tokio + hyper 1.x)
 5. **LAN / AirPlay Playback with Token Protection**
    - Supports optional `BindHost::Lan` (`0.0.0.0`) with a per-session 128-bit token (`/v1/<token>/...`), rejecting unauthorized LAN requests with `403 Forbidden`.
 6. **Desktop / CLI Media Caching & Testing**
-   - Run `ktvc-cli serve` locally in front of VLC, mpv, or `ffplay`, or use `ktvc-cli bench-origin` for deterministic Range/HLS/latency regression testing.
+   - Run `streamcache-cli serve` locally in front of VLC, mpv, or `ffplay`, or use `streamcache-cli bench-origin` for deterministic Range/HLS/latency regression testing.
 
 ### When NOT to Use This Repository
 
@@ -74,18 +74,18 @@ ktvc-proxy (tokio + hyper 1.x)
 cargo test --workspace
 
 # 2. Start a local benchmark origin serving a media directory
-cargo run -p ktvc-cli -- bench-origin --dir ./fixtures --port 9000 --latency-ms 50
+cargo run -p streamcache-cli -- bench-origin --dir ./fixtures --port 9000 --latency-ms 50
 
 # 3. Start the local caching proxy in another terminal
-cargo run -p ktvc-cli -- serve --port 8080 --token devtoken --cache-dir /tmp/ktvc-cache
+cargo run -p streamcache-cli -- serve --port 8080 --token devtoken --cache-dir /tmp/streamcache-cache
 
 # 4. Generate a proxy URL and stream it (first request caches, second hits disk with 0 origin traffic)
-PROXY_URL=$(cargo run -p ktvc-cli -- proxy-url --base http://127.0.0.1:8080 --token devtoken http://127.0.0.1:9000/sample.mp4)
+PROXY_URL=$(cargo run -p streamcache-cli -- proxy-url --base http://127.0.0.1:8080 --token devtoken http://127.0.0.1:9000/sample.mp4)
 curl -i -H "Range: bytes=0-1023" "$PROXY_URL"
 
 # 5. Inspect or clean cache
-cargo run -p ktvc-cli -- --cache-dir /tmp/ktvc-cache cache list
-cargo run -p ktvc-cli -- --cache-dir /tmp/ktvc-cache cache delete-all
+cargo run -p streamcache-cli -- --cache-dir /tmp/streamcache-cache cache list
+cargo run -p streamcache-cli -- --cache-dir /tmp/streamcache-cache cache delete-all
 ```
 
 ---
@@ -100,17 +100,17 @@ Build the XCFramework and Swift bindings:
 ./scripts/build-ios-xcframework.sh
 ```
 
-Usage with `KTVCacheKit` (`bindings/ios/KTVCacheKit`):
+Usage with `StreamCacheKit` (`bindings/ios/StreamCacheKit`):
 
 ```swift
 import AVFoundation
-import KTVCacheKit
+import StreamCacheKit
 
-try KTVHTTPCache.shared.configure(maxCacheBytes: 500 * 1024 * 1024)
-try KTVHTTPCache.shared.startProxy()
+try StreamCache.shared.configure(maxCacheBytes: 500 * 1024 * 1024)
+try StreamCache.shared.startProxy()
 
 let originalURL = URL(string: "https://cdn.example.com/hls/master.m3u8")!
-let proxyURL = try KTVHTTPCache.shared.proxyURL(withOriginalURL: originalURL)
+let proxyURL = try StreamCache.shared.proxyURL(withOriginalURL: originalURL)
 let player = AVPlayer(url: proxyURL)
 player.play()
 ```
@@ -123,13 +123,13 @@ Build JNI `.so` libraries (with Android 15+ 16KB page-size alignment) and Kotlin
 ./scripts/build-android-aar.sh
 ```
 
-Usage with `ktvc-kit` (`bindings/android/ktvc-kit`):
+Usage with `streamcache-kit` (`bindings/android/streamcache-kit`):
 
 ```kotlin
-KTVHTTPCache.configure(cacheDir = File(cacheDir, "ktvc"), maxCacheBytes = 500L * 1024 * 1024)
-KTVHTTPCache.startProxy()
+StreamCache.configure(cacheDir = File(cacheDir, "streamcache"), maxCacheBytes = 500L * 1024 * 1024)
+StreamCache.startProxy()
 
-val proxyUrl = KTVHTTPCache.proxyUrl("https://cdn.example.com/video.mp4")
+val proxyUrl = StreamCache.proxyUrl("https://cdn.example.com/video.mp4")
 exoPlayer.setMediaItem(MediaItem.fromUri(proxyUrl))
 exoPlayer.prepare()
 exoPlayer.play()
@@ -157,7 +157,7 @@ exoPlayer.play()
 
 ## Known Limitations
 
-- **Platform `Transport` adapter required in production**: Do not replace `URLSession` / `OkHttp` with `ktvc-transport-http` in mobile production apps if you rely on OS ATS, system proxies, corporate CAs, or iOS background task assertions.
+- **Platform `Transport` adapter required in production**: Do not replace `URLSession` / `OkHttp` with `streamcache-transport-http` in mobile production apps if you rely on OS ATS, system proxies, corporate CAs, or iOS background task assertions.
 - **No DRM support**: FairPlay / Widevine license proxying and encrypted key management are out of scope for v1.
 - **No background OS download manager**: iOS `URLSessionConfiguration.background` and Android `WorkManager` orchestration remain the host app's responsibility.
 - **Protocol details**: See [docs/PROTOCOL.md](docs/PROTOCOL.md).
@@ -175,7 +175,7 @@ This project is dual-licensed under your choice of:
 
 1. **Clean-Room Reimplementation**: `streamcache-rs` is an independent Rust reimplementation inspired by the high-level architecture and public caching semantics of [ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) (MIT License). **Zero source code** from `KTVHTTPCache`, `CocoaHTTPServer`, or `CocoaAsyncSocket` has been copied into this repository.
 2. **Permissive Rust Core Dependencies**: All core crates (`tokio`, `hyper`, `serde`, `bytes`, `url`, `sha2`, `base64`, `parking_lot`, `thiserror`, `tracing`, `reqwest`, `clap`) use permissive licenses (`MIT` / `Apache-2.0` / `BSD-3-Clause` / `ISC`).
-3. **UniFFI (`MPL-2.0`) Compliance**: `ktvc-uniffi` depends on Mozilla's `uniffi` crate, which is licensed under **MPL-2.0** (file-level weak copyleft):
+3. **UniFFI (`MPL-2.0`) Compliance**: `streamcache-uniffi` depends on Mozilla's `uniffi` crate, which is licensed under **MPL-2.0** (file-level weak copyleft):
    - Linking unmodified `uniffi` in an MIT/Apache-2.0 or proprietary mobile app is permitted without re-licensing your own source code.
    - Any modifications made directly to `uniffi`'s own files must remain under MPL-2.0.
-   - When distributing compiled binaries (`KTVCore.xcframework`, Android `.aar`/`.so`), retain the [NOTICE](NOTICE) file and MPL-2.0 attribution for `uniffi`.
+   - When distributing compiled binaries (`StreamCacheCore.xcframework`, Android `.aar`/`.so`), retain the [NOTICE](NOTICE) file and MPL-2.0 attribution for `uniffi`.

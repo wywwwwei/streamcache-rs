@@ -1,0 +1,70 @@
+package com.streamcache
+
+import okhttp3.OkHttpClient
+import uniffi.streamcache_uniffi.BindHostFfi
+import uniffi.streamcache_uniffi.CacheItemFfi
+import uniffi.streamcache_uniffi.StreamCacheConfig
+import uniffi.streamcache_uniffi.StreamCacheEngine
+import uniffi.streamcache_uniffi.LoaderHandleFfi
+import uniffi.streamcache_uniffi.ProxyInfoFfi
+import java.io.File
+
+/**
+ * High-level Kotlin facade matching the iOS `StreamCache` API.
+ */
+object StreamCache {
+    @Volatile
+    private var core: StreamCacheEngine? = null
+
+    fun configure(
+        cacheDir: File,
+        maxCacheBytes: Long = 500L * 1024L * 1024L,
+        bindHost: BindHostFfi = BindHostFfi.LOCALHOST,
+        port: Int = 0,
+        okHttpClient: OkHttpClient = OkHttpClient()
+    ) {
+        cacheDir.mkdirs()
+        val cfg = StreamCacheConfig(
+            cacheDir = cacheDir.absolutePath,
+            bindHost = bindHost,
+            port = port.toUShort(),
+            maxCacheBytes = maxCacheBytes.toULong(),
+            downloadTimeoutMs = 30_000u,
+            passthroughUnaccepted = false,
+            cacheVodPlaylists = true,
+            cacheLivePlaylists = false,
+            hlsPreloadConcurrency = 2u,
+            sessionToken = null,
+            extraRequestHeaders = emptyMap()
+        )
+        val instance = StreamCacheEngine(cfg)
+        instance.setTransport(OkHttpTransport(instance, okHttpClient))
+        core = instance
+    }
+
+    fun startProxy(): ProxyInfoFfi =
+        requireNotNull(core) { "Call StreamCache.configure() first" }.startProxy()
+
+    fun stopProxy() {
+        core?.stopProxy()
+    }
+
+    fun isRunning(): Boolean = core?.isRunning() ?: false
+
+    fun proxyUrl(originalUrl: String): String =
+        requireNotNull(core) { "Proxy not initialized" }.proxyUrl(originalUrl)
+
+    fun preload(url: String, headers: Map<String, String> = emptyMap(), start: ULong? = null, end: ULong? = null): LoaderHandleFfi =
+        requireNotNull(core) { "Engine not initialized" }.preload(url, headers, start, end)
+
+    fun preloadHls(url: String, headers: Map<String, String> = emptyMap()): LoaderHandleFfi =
+        requireNotNull(core) { "Engine not initialized" }.preloadHls(url, headers)
+
+    fun cacheItem(url: String): CacheItemFfi? = core?.cacheItem(url)
+    fun totalCacheBytes(): Long = core?.totalCacheBytes()?.toLong() ?: 0L
+    fun setMaxCacheSize(bytes: Long) { core?.setMaxCacheBytes(bytes.toULong()) }
+    fun deleteCache(url: String) { core?.deleteCache(url) }
+    fun deleteAllCache() { core?.deleteAllCaches() }
+    fun onBackground() { core?.onBackground() }
+    fun onForeground() { core?.onForeground() }
+}

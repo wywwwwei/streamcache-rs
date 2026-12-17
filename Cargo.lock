@@ -841,128 +841,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ktvc-cache"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ktvc-core",
- "parking_lot",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "ktvc-cli"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "clap",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ktvc-cache",
- "ktvc-core",
- "ktvc-engine",
- "ktvc-proxy",
- "ktvc-transport-http",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "ktvc-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "hex",
- "percent-encoding",
- "proptest",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "ktvc-engine"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ktvc-cache",
- "ktvc-core",
- "parking_lot",
- "proptest",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "ktvc-proxy"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "ktvc-core",
- "ktvc-engine",
- "ktvc-transport-http",
- "parking_lot",
- "rand 0.8.8",
- "reqwest",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "ktvc-transport-http"
-version = "0.1.0"
-dependencies = [
- "futures-util",
- "ktvc-core",
- "reqwest",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
-]
-
-[[package]]
-name = "ktvc-uniffi"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "ktvc-core",
- "ktvc-engine",
- "ktvc-proxy",
- "parking_lot",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "uniffi",
- "url",
-]
-
-[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1671,6 +1549,128 @@ name = "static_assertions"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
+
+[[package]]
+name = "streamcache-cache"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "streamcache-core",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "streamcache-cli"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "streamcache-cache",
+ "streamcache-core",
+ "streamcache-engine",
+ "streamcache-proxy",
+ "streamcache-transport-http",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
+name = "streamcache-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "hex",
+ "percent-encoding",
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.21",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "streamcache-engine"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "proptest",
+ "streamcache-cache",
+ "streamcache-core",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "streamcache-proxy"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "parking_lot",
+ "rand 0.8.8",
+ "reqwest",
+ "streamcache-core",
+ "streamcache-engine",
+ "streamcache-transport-http",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "streamcache-transport-http"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "reqwest",
+ "streamcache-core",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "streamcache-uniffi"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "parking_lot",
+ "streamcache-core",
+ "streamcache-engine",
+ "streamcache-proxy",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "uniffi",
+ "url",
+]
 
 [[package]]
 name = "strsim"
