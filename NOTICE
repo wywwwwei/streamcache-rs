@@ -1,0 +1,46 @@
+streamcache-rs
+Copyright (c) 2026 streamcache-rs contributors
+
+This project is dual-licensed under the MIT License and the Apache License,
+Version 2.0 (SPDX: MIT OR Apache-2.0). You may choose either license at your
+option.
+
+================================================================================
+Clean-Room Design & Attribution Notice
+================================================================================
+
+This repository is an independent, clean-room Rust implementation inspired by
+the high-level architecture and public caching semantics of:
+
+  - ChangbaDevs/KTVHTTPCache (MIT License)
+    https://github.com/ChangbaDevs/KTVHTTPCache
+
+No source code, headers, or copyrighted assets from ChangbaDevs/KTVHTTPCache,
+CocoaHTTPServer (BSD), or CocoaAsyncSocket (Public Domain) have been copied or
+translated line-by-line into this repository.
+
+================================================================================
+Third-Party Dependencies Notice
+================================================================================
+
+Core Rust dependencies (tokio, hyper, serde, bytes, url, sha2, base64,
+parking_lot, thiserror, tracing, reqwest, clap) are licensed under permissive
+licenses (MIT / Apache-2.0 / BSD-3-Clause / ISC / Unicode-3.0).
+
+UniFFI (uniffi-rs, Mozilla) is licensed under the Mozilla Public License 2.0
+(MPL-2.0):
+  - MPL-2.0 is a file-level weak copyleft license.
+  - Using uniffi as an unmodified library dependency in an MIT/Apache-2.0
+    project and distributing compiled binaries (XCFramework / AAR / .so) is
+    permitted without re-licensing your own files.
+  - If you modify uniffi's own source files, those modifications must remain
+    under MPL-2.0.
+  - Ensure your binary distribution includes the MPL-2.0 notice / attribution
+    for uniffi as required by MPL-2.0 Section 3.
+
+Mobile platform adapters:
+  - iOS adapter links against Apple system frameworks (Foundation, AVFoundation).
+  - Android adapter depends on OkHttp (Apache-2.0) and optionally AndroidX
+    Media3 / ExoPlayer (Apache-2.0).
+  - The optional iOS benchmark demo compares against Legacy KTVHTTPCache (MIT)
+    via external CocoaPods/SPM integration; legacy code is not vendored here.

@@ -1,0 +1,40 @@
+[package]
+name = "ktvc-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ktvc-core = { path = "../crates/ktvc-core" }
+ktvc-uniffi = { path = "../crates/ktvc-uniffi" }
+serde_json = "1.0"
+url = "2.5"
+
+[[bin]]
+name = "proxy_path"
+path = "fuzz_targets/proxy_path.rs"
+doc = false
+
+[[bin]]
+name = "range_header"
+path = "fuzz_targets/range_header.rs"
+doc = false
+
+[[bin]]
+name = "playlist_rewrite"
+path = "fuzz_targets/playlist_rewrite.rs"
+doc = false
+
+[[bin]]
+name = "unit_meta_json"
+path = "fuzz_targets/unit_meta_json.rs"
+doc = false
+
+[[bin]]
+name = "ffi_bridge_events"
+path = "fuzz_targets/ffi_bridge_events.rs"
+doc = false
