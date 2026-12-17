@@ -24,7 +24,7 @@ jobs:
 
   ios-cross-check:
     name: iOS aarch64 cross-compile check
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
