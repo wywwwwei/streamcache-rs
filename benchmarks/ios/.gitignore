@@ -1,0 +1,6 @@
+Vendor/
+fixtures/
+DerivedData/
+*.xcworkspace
+.DS_Store
+benchmark_results.json

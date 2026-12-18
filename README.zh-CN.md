@@ -156,6 +156,7 @@ exoPlayer.play()
 - **原生 HLS VOD 预加载与热播优势**：一行 `preloadHLS(url:)` 即可实现 **11.9x** 起播与 **37.7x** Seek 加速；热播 HLS 的 TTFB 与 Seek 也全面领先 `KTVHTTPCache`。
 - **Single-flight 请求去重**：多路并发同 URL 自动合并为 1 次上游拉取，避免 `KTVHTTPCache` 3 倍重复回源与 3 倍重复写盘。
 - **更低稳态内存**：Run 3 稳态峰值内存 6/7 场景低于 `KTVHTTPCache`（`93.8–110.5 MiB` vs `95.7–112.9 MiB`）。
+- **本地复现**：完整的 iOS 对比测试工程源码、素材生成与统计脚本位于 [benchmarks/ios/](benchmarks/ios/README.zh-CN.md)。
 
 ---
 

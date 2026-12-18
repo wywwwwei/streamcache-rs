@@ -156,6 +156,7 @@ Three-way comparison against [ChangbaDevs/KTVHTTPCache](https://github.com/Chang
 - **Native HLS VOD preload & hot-cache speed**: One-call `preloadHLS(url:)` delivers **11.9x** faster startup and **37.7x** faster seek compared to `KTVHTTPCache`; hot HLS playback also outperforms `KTVHTTPCache` on both TTFB and seek.
 - **Single-flight deduplication**: Concurrent requests for the same URL coalesce into a single upstream download, avoiding `KTVHTTPCache`'s 3× duplicate CDN traffic and 3× duplicate disk writes.
 - **Lower steady-state memory**: Lower peak `phys_footprint` than `KTVHTTPCache` in 6/7 steady-state scenarios (Run 3: `93.8–110.5 MiB` vs. `95.7–112.9 MiB`).
+- **Reproduce locally**: Full iOS benchmark harness, fixture generator, and aggregation scripts are in [benchmarks/ios/](benchmarks/ios/README.md).
 
 ---
 
