@@ -140,23 +140,21 @@ exoPlayer.play()
 
 ## Benchmarks (iOS `AVPlayer`)
 
-Three-way comparison against [ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) and uncached native `AVPlayer` on iOS Simulator against a throttled local `streamcache-cli bench-origin` (3-round ABBA ordering, 36/36 pass, Seek averaged across `50% → 90% → 10%`):
+Three-way comparison against [ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) and uncached native `AVPlayer` on iOS Simulator against a throttled local `streamcache-cli bench-origin` (3-round ABBA ordering, all runs passed):
 
-| Scenario | Metric (Median) | `streamcache-rs` | `KTVHTTPCache` | Direct `AVPlayer` | Summary |
+| Scenario | Metric (Median) | `streamcache-rs` | `KTVHTTPCache` | Direct `AVPlayer` | Takeaway |
 |---|---|---:|---:|---:|---|
-| **`cold-mp4-15mb`** | TTFB | **417.5 ms** | 429.6 ms | 328.4 ms | 12 ms faster than `KTVHTTPCache` |
-| | Seek | **1551.2 ms** | 1643.5 ms | 1517.0 ms | 92 ms faster than `KTVHTTPCache`, close to direct |
-| **`warm-mp4-15mb`** | TTFB | **56.7 ms** | 62.7 ms | 315.6 ms | **5.6x** faster than direct, 9.6% faster than `KTVHTTPCache` |
-| | Seek | 276.1 ms | **215.8 ms** | 1525.7 ms | **5.5x** faster than direct, lower tail variance (max 342 vs 541 ms) |
-| **`cold-hls-vod`** | TTFB | 1312.5 ms | 1306.4 ms | 1287.5 ms | Virtually zero proxy overhead |
-| | Seek | 4511.5 ms | 4509.5 ms | 4967.6 ms | ~456 ms faster than direct (cached segment hit on `10%` seek) |
-| **`warm-hls-vod`** | TTFB | **110.2 ms** | 114.8 ms | 1293.8 ms | **11.7x** faster than direct, 4.0% faster than `KTVHTTPCache` |
-| | Seek | **97.3 ms** | 108.2 ms | 4971.3 ms | **51.1x** faster than direct, **10.1%** faster than `KTVHTTPCache` |
+| **`cold-mp4-15mb`** | TTFB / Seek | **406 ms / 1349 ms** | 433 ms / 1642 ms | 340 ms / 1578 ms | Cold seek **17.8% faster** than `KTVHTTPCache` & **14.5% faster** than direct |
+| **`rapid-seek-mp4`** *(6x scrub)* | Avg Seek | **1106 ms** | 1247 ms | 1259 ms | Fastest in every round (**11.3% faster** than `KTVHTTPCache`) |
+| **`warm-hls-vod`** | TTFB / Seek | **109 ms / 100 ms** | 109 ms / 104 ms | 1291 ms / 4977 ms | **11.9x** faster startup & **50.0x** faster seek vs. direct |
+| **`preload-hls-vod`** | TTFB / Seek | **114 ms / 118 ms** | 1294 ms / 4534 ms | 1279 ms / 4958 ms | **11.4x** faster startup & **38.4x** faster seek (`KTVHTTPCache` lacks HLS preload) |
+| **`concurrent-same-url`** *(3×2 MiB)* | Disk / Origin Traffic | **2.00 MiB (1×)** | 6.00 MiB (3×) | 0 / 6.00 MiB (3×) | Single-flight saves **66.7%** origin bandwidth & duplicate disk writes |
 
 **Key Takeaways:**
-- **Hot cache speedups**: Up to **5.6x** faster MP4 startup/seek, **11.7x** faster HLS startup, and **51.1x** faster HLS seek compared to uncached `AVPlayer`.
-- **Parity & wins vs. legacy `KTVHTTPCache`**: Matches or outperforms `KTVHTTPCache` on cold/warm MP4 TTFB, cold MP4 seek, warm HLS TTFB/seek, and steady-state peak memory (`90.2–98.9 MiB` vs. `93.5–99.7 MiB` in Run 3).
-- **Deterministic disk accounting**: `warm-hls-vod` commits `14,503,004` bytes identically across all 3 runs (byte-for-byte identical to `KTVHTTPCache`), with zero orphaned prefetch traffic after playback stops.
+- **Faster cold & rapid seeking**: 512 KiB minimum fetch window alignment + covering-flight coalescing eliminates serial 64 KiB round-trips, outperforming both `KTVHTTPCache` and direct `AVPlayer` on cold/rapid MP4 seek.
+- **Native HLS VOD preload & predictive prefetch**: One-call `preloadHLS(url:)` delivers **11.4x** faster startup and **38.4x** faster seek compared to `KTVHTTPCache`.
+- **Single-flight deduplication**: Concurrent requests for the same URL coalesce into a single upstream download, avoiding `KTVHTTPCache`'s 3× duplicate CDN traffic and 3× duplicate disk writes.
+- **Lower steady-state memory**: Lower peak `phys_footprint` than `KTVHTTPCache` across all Run 3 steady-state scenarios (`104.8–112.6 MiB` vs. `111.3–119.1 MiB`).
 
 ---
 
