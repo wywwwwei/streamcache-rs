@@ -28,6 +28,7 @@ public final class StreamCache {
         advertiseHost: String? = nil,
         port: UInt16 = 0,
         followRedirects: Bool = true,
+        logLevel: LogLevelFfi = .warn,
         sessionConfiguration: URLSessionConfiguration = .default
     ) throws {
         close()
@@ -54,11 +55,17 @@ public final class StreamCache {
             livePlaylistTtlMs: 2_000,
             hlsPreloadConcurrency: 2,
             sessionToken: nil,
-            extraRequestHeaders: [:]
+            extraRequestHeaders: [:],
+            logLevel: logLevel
         )
 
         let instance = try StreamCacheEngine(config: cfg)
-        let adapter = URLSessionTransport(cache: instance, configuration: sessionConfiguration)
+        let enableDebug = (logLevel == .debug || logLevel == .trace)
+        let adapter = URLSessionTransport(
+            cache: instance,
+            configuration: sessionConfiguration,
+            enableDebugLogging: enableDebug
+        )
         instance.setTransport(transport: adapter)
 
         var tokens: [NSObjectProtocol] = []
@@ -172,6 +179,10 @@ public final class StreamCache {
 
     public func deleteCache(for url: URL) throws {
         try core?.deleteCache(url: url.absoluteString)
+    }
+
+    public func setLogLevel(_ level: LogLevelFfi) {
+        setStreamcacheLogLevel(level: level)
     }
 
     public func deleteAllCache() throws {

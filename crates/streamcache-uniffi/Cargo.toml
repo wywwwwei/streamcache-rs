@@ -29,6 +29,7 @@ parking_lot.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true
 uniffi.workspace = true
 url.workspace = true
 

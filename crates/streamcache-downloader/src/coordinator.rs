@@ -145,6 +145,12 @@ impl DownloadCoordinator {
                 .filter(|j| !j.shared.cancel.is_cancelled())
             {
                 let mut inner = existing.shared.inner.lock();
+                tracing::debug!(
+                    key = %&spec.cache_key[..spec.cache_key.len().min(12)],
+                    range = ?spec.range,
+                    emitted_any = inner.emitted_any,
+                    "single-flight download coalesced"
+                );
                 if !inner.emitted_any {
                     let (tx, rx) = mpsc::channel(16);
                     inner.live_txs.push(tx);
@@ -220,7 +226,12 @@ impl DownloadCoordinator {
         {
             return;
         }
-        let job = self.spawn_job(fkey.clone(), transport, spec, true, None);
+        let job = self.spawn_job(fkey.clone(), transport, spec.clone(), true, None);
+        tracing::debug!(
+            key = %&spec.cache_key[..spec.cache_key.len().min(12)],
+            range = ?spec.range,
+            "background prefetch job started"
+        );
         flights.insert(fkey, job);
     }
 
@@ -339,11 +350,25 @@ impl DownloadCoordinator {
         let validated = match validate_response(&meta, &spec.range, &self.config, &policy) {
             Ok(v) => v,
             Err(e) => {
+                tracing::warn!(
+                    url = %spec.request_url,
+                    status = meta.status,
+                    error = %e,
+                    "upstream response validation failed"
+                );
                 gate.cancel();
                 publish_header_result(shared, Err(e.clone()));
                 return Err(e);
             }
         };
+        tracing::debug!(
+            key = %&spec.cache_key[..spec.cache_key.len().min(12)],
+            status = validated.status,
+            stream_offset = validated.stream_offset,
+            stream_len = ?validated.stream_len,
+            final_url = %meta.final_url,
+            "upstream response validated"
+        );
 
         // Persist metadata if cacheable
         let mut lease: Option<WriteLease> = None;

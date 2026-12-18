@@ -582,6 +582,14 @@ impl CacheStore {
             }
         }
 
+        if !to_delete_dirs.is_empty() {
+            tracing::debug!(
+                evicted_units = to_delete_dirs.len(),
+                incoming_len = incoming_len,
+                max_bytes = max_bytes,
+                "LRU evicted idle cache units"
+            );
+        }
         for key in to_delete_dirs {
             let _ = remove_unit_files(&self.units_dir, &key);
         }
@@ -694,6 +702,13 @@ impl CacheStore {
             let _ = fs::remove_file(unit_dir.join(old_file));
         }
 
+        tracing::debug!(
+            key = %&key[..key.len().min(12)],
+            offset = offset,
+            written = written,
+            complete = complete,
+            "committed segment write lease"
+        );
         // Flush only if debounce window has elapsed (or debounce == 0) (P1-4)
         self.flush_due(now, false)?;
         Ok(())

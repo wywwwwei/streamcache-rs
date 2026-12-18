@@ -45,6 +45,10 @@ impl GateState {
                 .is_ok()
         {
             if let Some(ref task) = *self.task.lock() {
+                tracing::debug!(
+                    buffered_bytes = self.buffered_bytes.load(Ordering::Relaxed),
+                    "flow gate resuming upstream transport"
+                );
                 task.resume();
             }
         }
@@ -97,7 +101,13 @@ impl TransportEvents for GateEvents {
         self.state.notify.notify_one();
 
         if new_buffered >= self.state.high_water_bytes {
-            self.state.paused.store(true, Ordering::Release);
+            if !self.state.paused.swap(true, Ordering::Release) {
+                tracing::debug!(
+                    buffered_bytes = new_buffered,
+                    high_water = self.state.high_water_bytes,
+                    "flow gate pausing upstream transport"
+                );
+            }
             FlowControl::Pause
         } else {
             FlowControl::Continue

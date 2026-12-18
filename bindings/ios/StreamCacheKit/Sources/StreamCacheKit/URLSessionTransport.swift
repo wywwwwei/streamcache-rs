@@ -1,4 +1,5 @@
 import Foundation
+import os.log
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -10,6 +11,8 @@ import UIKit
 /// exactly-once `transportOnComplete` delivery including on cancel and non-HTTP responses.
 public final class URLSessionTransport: NSObject, TransportCallback, @unchecked Sendable {
     private let lock = NSLock()
+    private let enableDebugLogging: Bool
+    private let logger = Logger(subsystem: "com.streamcache.kit", category: "URLSessionTransport")
     private weak var cache: StreamCacheEngine?
     private var session: URLSession!
     private var tasksByRequestId: [UInt64: URLSessionDataTask] = [:]
@@ -24,9 +27,11 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
 
     public init(
         cache: StreamCacheEngine,
-        configuration: URLSessionConfiguration = .default
+        configuration: URLSessionConfiguration = .default,
+        enableDebugLogging: Bool = false
     ) {
         self.cache = cache
+        self.enableDebugLogging = enableDebugLogging
         super.init()
         let cfg = configuration.copy() as! URLSessionConfiguration
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -92,6 +97,10 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
         if activeCount == 1 {
             beginBackgroundTaskIfNeeded()
         }
+        if enableDebugLogging {
+            let rangeHdr = urlRequest.value(forHTTPHeaderField: "Range") ?? "full"
+            logger.debug("startRequest id=\(requestId) range=\(rangeHdr, privacy: .public) url=\(request.url, privacy: .public)")
+        }
         task.resume()
     }
 
@@ -116,6 +125,9 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
         lock.unlock()
 
         if wasPaused {
+            if enableDebugLogging {
+                logger.debug("resumeRequest id=\(requestId)")
+            }
             task?.resume()
         }
     }
@@ -194,6 +206,12 @@ extension URLSessionTransport: URLSessionDataDelegate {
         }
 
         let finalUrl = httpResp.url?.absoluteString ?? dataTask.originalRequest?.url?.absoluteString ?? ""
+        if enableDebugLogging {
+            let ct = headers["content-type"] ?? "-"
+            let cr = headers["content-range"] ?? "-"
+            let cl = headers["content-length"] ?? "-"
+            logger.debug("didReceiveResponse id=\(requestId) status=\(httpResp.statusCode) ct=\(ct, privacy: .public) cl=\(cl, privacy: .public) cr=\(cr, privacy: .public)")
+        }
         cache?.transportOnResponse(
             requestId: requestId,
             status: UInt16(httpResp.statusCode),
@@ -221,6 +239,9 @@ extension URLSessionTransport: URLSessionDataDelegate {
             }
             lock.unlock()
             if shouldSuspend {
+                if enableDebugLogging {
+                    logger.debug("pauseRequest id=\(requestId)")
+                }
                 dataTask.suspend()
             }
         }
@@ -243,6 +264,10 @@ extension URLSessionTransport: URLSessionDataDelegate {
         }
 
         guard let requestId else { return }
+        if enableDebugLogging {
+            let errDesc = error?.localizedDescription ?? "ok"
+            logger.debug("didComplete id=\(requestId) result=\(errDesc, privacy: .public)")
+        }
         if let nsErr = error as NSError? {
             if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                 cache?.transportOnComplete(requestId: requestId, error: "cancelled")

@@ -27,7 +27,8 @@ class OkHttpTransport(
     private val client: OkHttpClient = OkHttpClient.Builder()
         .followRedirects(true)
         .followSslRedirects(true)
-        .build()
+        .build(),
+    private val debugLog: ((String) -> Unit)? = null
 ) : TransportCallback {
 
     private class ActiveRequest(val call: Call) {
@@ -61,11 +62,13 @@ class OkHttpTransport(
         val call = perReqClient.newCall(reqBuilder.build())
         val state = ActiveRequest(call)
         active[requestId] = state
+        debugLog?.invoke("startRequest id=$requestId url=${request.url}")
 
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 active.remove(requestId)
                 val msg = if (call.isCanceled() || state.cancelled) "cancelled" else (e.message ?: "io error")
+                debugLog?.invoke("onFailure id=$requestId msg=$msg")
                 cache.transportOnComplete(requestId, msg)
             }
 
@@ -75,6 +78,7 @@ class OkHttpTransport(
                     for (i in 0 until resp.headers.size) {
                         headers[resp.headers.name(i).lowercase()] = resp.headers.value(i)
                     }
+                    debugLog?.invoke("onResponse id=$requestId status=${resp.code} ct=${headers["content-type"]} cr=${headers["content-range"]}")
                     cache.transportOnResponse(
                         requestId = requestId,
                         status = resp.code.toUShort(),
@@ -100,11 +104,13 @@ class OkHttpTransport(
                             val beforeEpoch = state.lock.withLock { state.resumeEpoch }
                             val fc = cache.transportOnChunk(requestId, chunk)
                             if (fc == FlowControlFfi.PAUSE) {
+                                debugLog?.invoke("pauseRequest id=$requestId")
                                 state.lock.withLock {
                                     while (state.resumeEpoch == beforeEpoch && !state.cancelled) {
                                         state.resumed.await()
                                     }
                                 }
+                                debugLog?.invoke("resumedRequest id=$requestId")
                             }
                         }
                         active.remove(requestId)

@@ -1,12 +1,15 @@
 package com.streamcache
 
+import android.util.Log
 import okhttp3.OkHttpClient
 import uniffi.streamcache_uniffi.BindHostFfi
 import uniffi.streamcache_uniffi.CacheItemFfi
 import uniffi.streamcache_uniffi.LoaderHandleFfi
+import uniffi.streamcache_uniffi.LogLevelFfi
 import uniffi.streamcache_uniffi.ProxyInfoFfi
 import uniffi.streamcache_uniffi.StreamCacheConfig
 import uniffi.streamcache_uniffi.StreamCacheEngine
+import uniffi.streamcache_uniffi.setStreamcacheLogLevel
 import java.io.File
 
 /**
@@ -23,6 +26,7 @@ object StreamCache {
         advertiseHost: String? = null,
         port: Int = 0,
         followRedirects: Boolean = true,
+        logLevel: LogLevelFfi = LogLevelFfi.WARN,
         okHttpClient: OkHttpClient = OkHttpClient()
     ) {
         close()
@@ -43,11 +47,21 @@ object StreamCache {
             livePlaylistTtlMs = 2_000u,
             hlsPreloadConcurrency = 2u,
             sessionToken = null,
-            extraRequestHeaders = emptyMap()
+            extraRequestHeaders = emptyMap(),
+            logLevel = logLevel
         )
         val instance = StreamCacheEngine(cfg)
-        instance.setTransport(OkHttpTransport(instance, okHttpClient))
+        val debugLogger: ((String) -> Unit)? = if (logLevel == LogLevelFfi.DEBUG || logLevel == LogLevelFfi.TRACE) {
+            { msg -> Log.d("StreamCache", msg) }
+        } else {
+            null
+        }
+        instance.setTransport(OkHttpTransport(instance, okHttpClient, debugLogger))
         core = instance
+    }
+
+    fun setLogLevel(level: LogLevelFfi) {
+        setStreamcacheLogLevel(level)
     }
 
     fun close() {

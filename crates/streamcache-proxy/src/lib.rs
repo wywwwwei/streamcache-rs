@@ -247,6 +247,15 @@ async fn handle_request(
         .as_ref()
         .is_some_and(|s| is_hls_content_type(s.headers.get("content-type")));
 
+    tracing::debug!(
+        request_id = req_id,
+        method = %method,
+        url = %target.original_url,
+        range = ?requested_range,
+        cached_is_hls = cached_is_hls,
+        "proxy request received"
+    );
+
     if is_hls_url(&target.original_url) || cached_is_hls {
         return handle_hls_request(
             req_id,

@@ -174,6 +174,13 @@ impl Reader {
             .ok_or_else(|| StreamCacheError::Internal("working unit missing".into()))?;
 
         let plans = plan_sources(self.request.range, &snap.range_set, snap.total_length)?;
+        tracing::debug!(
+            key = %&self.key[..self.key.len().min(12)],
+            range = ?self.request.range,
+            known_total = ?snap.total_length,
+            plans = ?plans,
+            "reader planned sources"
+        );
         self.plans = plans;
 
         // Case 1: Empty plan (0-byte resource with Full request)

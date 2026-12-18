@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
 use parking_lot::Mutex;
@@ -13,9 +13,67 @@ use streamcache_core::{
 use streamcache_engine::{CacheEngine, DataRequest, LoaderHandle};
 use streamcache_proxy::ProxyServer;
 use tokio::runtime::Runtime;
+use tracing::level_filters::LevelFilter;
+use tracing_subscriber::prelude::*;
+use tracing_subscriber::reload;
 use url::Url;
 
 uniffi::setup_scaffolding!();
+
+static LOG_RELOAD_HANDLE: OnceLock<reload::Handle<LevelFilter, tracing_subscriber::Registry>> =
+    OnceLock::new();
+
+/// Runtime log verbosity for Rust internals (usable in `--release` mobile builds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LogLevelFfi {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Trace,
+}
+
+impl From<LogLevelFfi> for LevelFilter {
+    fn from(level: LogLevelFfi) -> Self {
+        match level {
+            LogLevelFfi::Off => LevelFilter::OFF,
+            LogLevelFfi::Error => LevelFilter::ERROR,
+            LogLevelFfi::Warn => LevelFilter::WARN,
+            LogLevelFfi::Info => LevelFilter::INFO,
+            LogLevelFfi::Debug => LevelFilter::DEBUG,
+            LogLevelFfi::Trace => LevelFilter::TRACE,
+        }
+    }
+}
+
+fn apply_log_level(level: LogLevelFfi) {
+    let filter: LevelFilter = level.into();
+    if let Some(handle) = LOG_RELOAD_HANDLE.get() {
+        let _ = handle.reload(filter);
+        return;
+    }
+    let (layer, handle) = reload::Layer::new(filter);
+    let fmt_layer = tracing_subscriber::fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(false)
+        .with_target(true)
+        .compact();
+    if tracing_subscriber::registry()
+        .with(layer)
+        .with(fmt_layer)
+        .try_init()
+        .is_ok()
+    {
+        let _ = LOG_RELOAD_HANDLE.set(handle);
+    }
+}
+
+/// Update Rust tracing log verbosity at runtime.
+#[uniffi::export]
+pub fn set_streamcache_log_level(level: LogLevelFfi) {
+    guard_ffi_infallible((), || apply_log_level(level));
+}
 
 /// Error type exposed over UniFFI.
 #[derive(Debug, thiserror::Error, uniffi::Error)]
@@ -101,6 +159,7 @@ pub struct StreamCacheConfig {
     pub hls_preload_concurrency: u8,
     pub session_token: Option<String>,
     pub extra_request_headers: HashMap<String, String>,
+    pub log_level: LogLevelFfi,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -387,6 +446,7 @@ impl StreamCacheEngine {
     #[uniffi::constructor]
     pub fn new(config: StreamCacheConfig) -> Result<Arc<Self>, StreamCacheFfiError> {
         guard_ffi(|| {
+            apply_log_level(config.log_level);
             let rt = Arc::new(
                 tokio::runtime::Builder::new_multi_thread()
                     .enable_all()
@@ -691,6 +751,7 @@ mod tests {
             hls_preload_concurrency: 2,
             session_token: None,
             extra_request_headers: HashMap::new(),
+            log_level: LogLevelFfi::Warn,
         })
         .unwrap();
 
