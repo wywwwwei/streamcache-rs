@@ -140,21 +140,22 @@ exoPlayer.play()
 
 ## 性能对比（iOS `AVPlayer`）
 
-在 iOS 模拟器上，针对限速本地源站 `streamcache-cli bench-origin`，对 `streamcache-rs`、[ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) 与原生直连 `AVPlayer` 进行 3 轮 ABBA 交替对比测试（关键场景中位数）：
+在 iOS 模拟器上，针对限速本地源站 `streamcache-cli bench-origin`，对 `streamcache-rs`、[ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) 与原生直连 `AVPlayer` 进行 3 轮 ABBA 交替对比测试（63/63 全通过，关键场景中位数）：
 
 | 场景 | 指标（中位数） | `streamcache-rs` | `KTVHTTPCache` | 原生 `AVPlayer` | 结论 |
 |---|---|---:|---:|---:|---|
-| **`cold-mp4-15mb`** | TTFB / Seek | **410 ms / 1020 ms** | 424 ms / 1668 ms | 336 ms / 1558 ms | 冷 Seek 比 `KTVHTTPCache` 快 **38.8%**，反超直连 **34.5%** |
-| **`rapid-seek-mp4`** *(6 次冷拖动)* | Seek 均值 | **967 ms** | 1354 ms | 1270 ms | 比 `KTVHTTPCache` 快 **28.6%**，反超直连 **23.9%** |
-| **`warm-hls-vod`** | TTFB / Seek | **114 ms / 97 ms** | 109 ms / 109 ms | 1301 ms / 4986 ms | 对比直连起播快 **11.4x**、Seek 快 **51.4x** |
-| **`preload-hls-vod`** | TTFB / Seek | **107 ms / 116 ms** | 1299 ms / 4523 ms | 1291 ms / 4964 ms | 起播快 **12.2x**、Seek 快 **39.1x**（`KTVHTTPCache` 无 HLS 预加载） |
+| **`cold-mp4-15mb`** | TTFB / Seek | **417 ms / 1258 ms** | 418 ms / 1638 ms | 336 ms / 1562 ms | 冷 Seek 比 `KTVHTTPCache` 快 **23.2%**，反超直连 **19.5%** |
+| **`rapid-seek-mp4`** *(6 次冷拖动)* | Seek 均值 | **949 ms** | 1280 ms | 1266 ms | 比 `KTVHTTPCache` 快 **25.9%**，反超直连 **25.1%** |
+| **`warm-mp4-15mb`** | TTFB | **63 ms** | 77 ms | 317 ms | 比 `KTVHTTPCache` 快 **17.9%**，比直连快 **5.0x** |
+| **`warm-hls-vod`** | TTFB / Seek | **112 ms / 100 ms** | 124 ms / 110 ms | 1292 ms / 4981 ms | 比 `KTVHTTPCache` 快 **9.8% / 8.8%**，Seek 比直连快 **49.7x** |
+| **`preload-hls-vod`** | TTFB / Seek | **111 ms / 120 ms** | 1314 ms / 4532 ms | 1291 ms / 4984 ms | 起播快 **11.9x**、Seek 快 **37.7x**（`KTVHTTPCache` 无 HLS 预加载） |
 | **`concurrent-same-url`** *(3×2 MiB)* | 落盘 / 回源量 | **2.00 MiB (1×)** | 6.00 MiB (3×) | 0 / 6.00 MiB (3×) | Single-flight 省掉 **66.7%** 回源带宽与重复写盘 |
 
 **核心亮点：**
-- **冷 Seek 与高频拖动反超直连**：通过 512 KiB 最小拉取窗口对齐与覆盖区间合并，消除 `AVPlayer` 串行 64 KiB 碎请求 RTT，冷 Seek 与密集拖动同时领先 `KTVHTTPCache` 与原生直连。
-- **原生 HLS VOD 预加载与智能预取**：一行 `preloadHLS(url:)` 即可实现 **11.4x** 起播与 **38.4x** Seek 加速。
+- **冷 Seek 与高频拖动反超直连**：通过 512 KiB 最小拉取窗口对齐 + 在途写文件直读，消除 `AVPlayer` 串行 64 KiB 碎请求 RTT，冷 Seek 与高频拖动比 `KTVHTTPCache` 快 **23%–26%**，`cold + warm` MP4 总 Seek 耗时 3/3 轮全胜。
+- **原生 HLS VOD 预加载与热播优势**：一行 `preloadHLS(url:)` 即可实现 **11.9x** 起播与 **37.7x** Seek 加速；热播 HLS 的 TTFB 与 Seek 也全面领先 `KTVHTTPCache`。
 - **Single-flight 请求去重**：多路并发同 URL 自动合并为 1 次上游拉取，避免 `KTVHTTPCache` 3 倍重复回源与 3 倍重复写盘。
-- **更低稳态内存**：Run 3 稳态峰值内存全面低于 `KTVHTTPCache`（`104.8–112.6 MiB` vs `111.3–119.1 MiB`）。
+- **更低稳态内存**：Run 3 稳态峰值内存 6/7 场景低于 `KTVHTTPCache`（`93.8–110.5 MiB` vs `95.7–112.9 MiB`）。
 
 ---
 
