@@ -914,6 +914,78 @@ video.m3u8\n";
         assert_eq!(transport.request_count.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn coalesced_reader_reads_in_progress_lease_before_tail_completes() {
+        let tmp = TempDir::new().unwrap();
+        // 32 KiB chunks with 25ms delay -> 512 KiB takes ~400ms total,
+        // while first 64 KiB (2 chunks) arrives in ~50ms!
+        let transport = MockTransport::new(32 * 1024);
+        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        let url_str = "https://cdn.example.com/in_progress_lease.mp4";
+        let url = Url::parse(url_str).unwrap();
+        transport.insert_custom(
+            url_str,
+            MockResource {
+                data: payload.clone(),
+                content_type: "video/mp4".into(),
+                final_url: None,
+                ignore_range: false,
+                omit_total_in_cr: false,
+                early_eof_at: None,
+                chunk_delay_ms: 25,
+                drop_without_complete: false,
+            },
+        );
+
+        let cfg = Config::new(tmp.path().to_path_buf());
+        let engine = CacheEngine::new(cfg, Some(transport.clone())).unwrap();
+
+        // 1. First reader requests bytes=0-32767 (widened to 0..=524287)
+        let mut r1 = engine
+            .open_reader(DataRequest {
+                url: url.clone(),
+                range: RequestedRange::From {
+                    start: 0,
+                    end: Some(32767),
+                },
+                headers: HeaderMap::new(),
+            })
+            .unwrap();
+        r1.prepare().await.unwrap();
+        let mut got1 = Vec::new();
+        while let Some(c) = r1.next_chunk().await.unwrap() {
+            got1.extend_from_slice(&c);
+        }
+        assert_eq!(got1, &payload[0..=32767]);
+        drop(r1);
+
+        // 2. Second reader requests bytes=32768-65535 immediately while 512 KiB tail is still downloading
+        let t0 = std::time::Instant::now();
+        let mut r2 = engine
+            .open_reader(DataRequest {
+                url: url.clone(),
+                range: RequestedRange::From {
+                    start: 32768,
+                    end: Some(65535),
+                },
+                headers: HeaderMap::new(),
+            })
+            .unwrap();
+        r2.prepare().await.unwrap();
+        let mut got2 = Vec::new();
+        while let Some(c) = r2.next_chunk().await.unwrap() {
+            got2.extend_from_slice(&c);
+        }
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(got2, &payload[32768..=65535]);
+        assert_eq!(transport.request_count.load(Ordering::SeqCst), 1);
+        // Must finish in ~25-100ms, NOT ~375ms waiting for the entire 512 KiB tail!
+        assert!(
+            elapsed_ms < 220,
+            "coalesced reader waited too long ({elapsed_ms}ms) instead of reading in-progress lease"
+        );
+    }
+
     proptest! {
         #[test]
         fn byte_range_slice_invariants(start in 0u64..1000, len in 1u64..500) {

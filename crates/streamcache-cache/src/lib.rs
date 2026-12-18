@@ -1144,6 +1144,42 @@ impl CacheStore {
     }
 }
 
+/// Read-only handle to an in-flight `WriteLease` temp file, allowing coalesced
+/// readers to `pread` already-written bytes immediately without waiting for the
+/// entire upstream download to complete and commit.
+#[derive(Clone)]
+pub struct LeaseReader {
+    file: Arc<File>,
+    base_offset: u64,
+}
+
+impl LeaseReader {
+    pub fn base_offset(&self) -> u64 {
+        self.base_offset
+    }
+
+    pub fn read_range_sync(&self, range: ByteRange) -> Result<Bytes, StreamCacheError> {
+        if range.start < self.base_offset {
+            return Err(StreamCacheError::CorruptCache(format!(
+                "lease read start {} < base_offset {}",
+                range.start, self.base_offset
+            )));
+        }
+        let file_offset = range.start - self.base_offset;
+        let len = range.len() as usize;
+        let mut buf = vec![0u8; len];
+        read_exact_at(&self.file, file_offset, &mut buf)?;
+        Ok(Bytes::from(buf))
+    }
+
+    pub async fn read_range(&self, range: ByteRange) -> Result<Bytes, StreamCacheError> {
+        let reader = self.clone();
+        tokio::task::spawn_blocking(move || reader.read_range_sync(range))
+            .await
+            .map_err(|e| StreamCacheError::Internal(format!("join error: {e}")))?
+    }
+}
+
 /// Exclusive temporary-file write lease backed by positioned writes (`pwrite`).
 pub struct WriteLease {
     store: Arc<CacheStore>,
@@ -1164,6 +1200,14 @@ impl WriteLease {
 
     pub fn offset(&self) -> u64 {
         self.offset
+    }
+
+    /// Create a read-only handle to this in-flight temporary file.
+    pub fn reader(&self) -> LeaseReader {
+        LeaseReader {
+            file: Arc::clone(&self.file),
+            base_offset: self.offset,
+        }
     }
 
     /// Append a chunk at the current write position via `spawn_blocking` + `pwrite`.

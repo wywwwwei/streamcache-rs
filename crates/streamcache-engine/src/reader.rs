@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use streamcache_cache::{CacheStore, WorkingGuard, FILE_READ_CHUNK_SIZE};
+use streamcache_cache::{CacheStore, LeaseReader, WorkingGuard, FILE_READ_CHUNK_SIZE};
 use streamcache_core::{
     plan_sources, ByteRange, Config, ContentRange, HeaderMap, NetworkRange, RequestedRange,
     SourcePlan, StreamCacheError, Transport,
@@ -64,6 +64,11 @@ struct PendingSub {
 
 enum ActiveSource {
     File {
+        cursor: u64,
+        end: u64,
+    },
+    InProgressLease {
+        lease: LeaseReader,
         cursor: u64,
         end: u64,
     },
@@ -436,6 +441,30 @@ impl Reader {
                         return Ok(Some(data));
                     }
                 }
+                Some(ActiveSource::InProgressLease { lease, cursor, end }) => {
+                    if cursor <= end {
+                        let chunk_end = cursor
+                            .saturating_add(FILE_READ_CHUNK_SIZE as u64 - 1)
+                            .min(end);
+                        let data = lease
+                            .read_range(ByteRange {
+                                start: cursor,
+                                end: chunk_end,
+                            })
+                            .await?;
+                        let next_cursor = chunk_end.saturating_add(1);
+                        if next_cursor <= end {
+                            self.active_source = Some(ActiveSource::InProgressLease {
+                                lease,
+                                cursor: next_cursor,
+                                end,
+                            });
+                        }
+                        self.bytes_read += data.len() as u64;
+                        self.cache_hit_bytes += data.len() as u64;
+                        return Ok(Some(data));
+                    }
+                }
                 Some(ActiveSource::Network { mut sub, remaining }) => match sub.as_mut() {
                     JobSubscription::Live { rx, .. } => {
                         let next = tokio::select! {
@@ -481,23 +510,13 @@ impl Reader {
                             }
                         }
                     }
-                    JobSubscription::WaitCached { done_rx, range, .. } => {
-                        // Wait for single-flight job to commit to disk, then switch to File reading
-                        let mut rx = done_rx.clone();
-                        loop {
-                            if let Some(res) = rx.borrow().clone() {
-                                res?;
-                                break;
-                            }
-                            tokio::select! {
-                                _ = self.cancel.cancelled() => return Err(StreamCacheError::UpstreamCancelled),
-                                changed = rx.changed() => {
-                                    if changed.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
+                    JobSubscription::WaitCached {
+                        done_rx,
+                        progress_rx,
+                        lease_reader,
+                        range,
+                        ..
+                    } => {
                         let end = if let Some(rem) = remaining {
                             if rem == 0 {
                                 continue;
@@ -506,6 +525,55 @@ impl Reader {
                         } else {
                             range.end
                         };
+                        let needed_end = end.saturating_add(1);
+                        let mut drx = done_rx.clone();
+                        let mut prx = progress_rx.clone();
+                        let lr = lease_reader.clone();
+
+                        // Read directly from the in-flight WriteLease as soon as our
+                        // exact needed offset is written, without waiting for a wider
+                        // upstream window (e.g. 512 KiB) to finish and commit!
+                        let use_lease = loop {
+                            if let Some(ref lease) = lr {
+                                if range.start >= lease.base_offset() && *prx.borrow() >= needed_end
+                                {
+                                    break true;
+                                }
+                            }
+                            if let Some(res) = drx.borrow().clone() {
+                                res?;
+                                break false;
+                            }
+                            tokio::select! {
+                                _ = self.cancel.cancelled() => return Err(StreamCacheError::UpstreamCancelled),
+                                p = prx.changed(), if lr.is_some() => {
+                                    if p.is_err() {
+                                        // Sender dropped; fall through to check done_rx
+                                        if let Some(res) = drx.borrow().clone() {
+                                            res?;
+                                        }
+                                        break false;
+                                    }
+                                }
+                                d = drx.changed() => {
+                                    if d.is_err() {
+                                        break false;
+                                    }
+                                }
+                            }
+                        };
+
+                        if use_lease {
+                            if let Some(lease) = lr {
+                                self.active_source = Some(ActiveSource::InProgressLease {
+                                    lease,
+                                    cursor: range.start,
+                                    end,
+                                });
+                                continue;
+                            }
+                        }
+
                         self.active_source = Some(ActiveSource::File {
                             cursor: range.start,
                             end,

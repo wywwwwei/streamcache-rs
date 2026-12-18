@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use parking_lot::Mutex;
-use streamcache_cache::{CacheStore, WriteLease};
+use streamcache_cache::{CacheStore, LeaseReader, WriteLease};
 use streamcache_core::{
     validate_response, ByteRange, Config, HeaderMap, NetworkRange, ResponsePolicy,
     StreamCacheError, Transport, UpstreamRequest, ValidatedResponse, FORWARDED_REQUEST_HEADERS,
@@ -60,12 +60,15 @@ pub enum JobSubscription {
         rx: mpsc::Receiver<Result<Bytes, StreamCacheError>>,
         _cancel_guard: SubscriberGuard,
     },
-    /// Attached to an already-started single-flight job; once `done` resolves,
-    /// the bytes are committed in `CacheStore` and can be read directly from disk.
+    /// Attached to an already-started single-flight job; can read directly from
+    /// `lease_reader` as soon as `progress_rx` reaches `range.end + 1`, or fall back
+    /// to `CacheStore` once `done_rx` resolves.
     WaitCached {
         validated: ValidatedResponse,
         final_url: Url,
         done_rx: watch::Receiver<Option<Result<(), StreamCacheError>>>,
+        progress_rx: watch::Receiver<u64>,
+        lease_reader: Option<LeaseReader>,
         cache_key: String,
         range: ByteRange,
     },
@@ -142,6 +145,7 @@ struct JobShared {
 
 struct JobInner {
     validated: Option<Result<(ValidatedResponse, Url), StreamCacheError>>,
+    lease_reader: Option<LeaseReader>,
     subscribers: usize,
     prefetch_refs: usize,
     background: bool,
@@ -152,6 +156,7 @@ struct JobInner {
 struct ActiveJob {
     shared: Arc<JobShared>,
     done_rx: watch::Receiver<Option<Result<(), StreamCacheError>>>,
+    progress_rx: watch::Receiver<u64>,
 }
 
 /// Single-flight download orchestrator (`DownloadCoordinator`).
@@ -280,6 +285,7 @@ impl DownloadCoordinator {
                 },
             }),
             None => {
+                let lease_reader = job.shared.inner.lock().lease_reader.clone();
                 if let Some(want) = covering_want {
                     let range = if let Some(total) = validated.total_length {
                         if total == 0 || want.start >= total {
@@ -296,6 +302,8 @@ impl DownloadCoordinator {
                         validated,
                         final_url,
                         done_rx: job.done_rx.clone(),
+                        progress_rx: job.progress_rx.clone(),
+                        lease_reader,
                         cache_key: spec.cache_key,
                         range,
                     });
@@ -312,6 +320,8 @@ impl DownloadCoordinator {
                     validated,
                     final_url,
                     done_rx: job.done_rx.clone(),
+                    progress_rx: job.progress_rx.clone(),
+                    lease_reader,
                     cache_key: spec.cache_key,
                     range,
                 })
@@ -453,6 +463,7 @@ impl DownloadCoordinator {
         initial_tx: Option<mpsc::Sender<Result<Bytes, StreamCacheError>>>,
     ) -> Arc<ActiveJob> {
         let (done_tx, done_rx) = watch::channel(None);
+        let (progress_tx, progress_rx) = watch::channel(0u64);
         let subscribers = usize::from(initial_tx.is_some());
         let prefetch_refs = usize::from(background);
         let live_txs = initial_tx.into_iter().collect();
@@ -461,6 +472,7 @@ impl DownloadCoordinator {
             cancel: CancellationToken::new(),
             inner: Mutex::new(JobInner {
                 validated: None,
+                lease_reader: None,
                 subscribers,
                 prefetch_refs,
                 background,
@@ -473,11 +485,12 @@ impl DownloadCoordinator {
         let job = Arc::new(ActiveJob {
             shared: Arc::clone(&shared),
             done_rx,
+            progress_rx,
         });
 
         let coord = Arc::clone(self);
         tokio::spawn(async move {
-            let outcome = coord.run_job(transport, spec, &shared).await;
+            let outcome = coord.run_job(transport, spec, &shared, &progress_tx).await;
             let _ = done_tx.send(Some(outcome));
             let mut flights = coord.flights.lock();
             if flights
@@ -512,6 +525,7 @@ impl DownloadCoordinator {
         transport: Arc<dyn Transport>,
         spec: JobSpec,
         shared: &Arc<JobShared>,
+        progress_tx: &watch::Sender<u64>,
     ) -> Result<(), StreamCacheError> {
         let _working = self
             .store
@@ -600,7 +614,10 @@ impl DownloadCoordinator {
                 validated.stream_offset,
                 validated.stream_len,
             ) {
-                Ok(l) => lease = Some(l),
+                Ok(l) => {
+                    shared.inner.lock().lease_reader = Some(l.reader());
+                    lease = Some(l);
+                }
                 Err(e) => {
                     gate.cancel();
                     publish_header_result(shared, Err(e.clone()));
@@ -654,6 +671,7 @@ impl DownloadCoordinator {
                             broadcast_error(shared, e.clone());
                             return Err(e);
                         }
+                        let _ = progress_tx.send(l.offset().saturating_add(l.written()));
                     }
 
                     received += chunk.len() as u64;

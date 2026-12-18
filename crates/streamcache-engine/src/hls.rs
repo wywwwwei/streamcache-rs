@@ -135,6 +135,7 @@ impl HlsService {
                 mut done_rx,
                 cache_key,
                 range,
+                ..
             } => {
                 loop {
                     if let Some(res) = done_rx.borrow().clone() {
