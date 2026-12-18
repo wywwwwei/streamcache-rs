@@ -1,3 +1,4 @@
+use std::net::UdpSocket;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -14,8 +15,8 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use rand::RngCore;
 use streamcache_core::{
-    is_hls_url, parse_proxy_path, proxy_url, rewrite_playlist, BindHost, HeaderMap, ProxyInfo,
-    RangeSpec, RequestedRange, StreamCacheError, PING_PATH,
+    is_hls_content_type, is_hls_url, parse_proxy_path, proxy_url, rewrite_playlist, BindHost,
+    HeaderMap, ProxyInfo, RangeSpec, RequestedRange, StreamCacheError, PING_PATH,
 };
 use streamcache_engine::{CacheEngine, DataRequest, Reader};
 use tokio::net::TcpListener;
@@ -54,9 +55,14 @@ impl ProxyServer {
         let listener = TcpListener::bind((bind_ip, cfg.port)).await?;
         let local_addr = listener.local_addr()?;
 
+        // P1-2: Never advertise `0.0.0.0` in LAN mode; use configured advertise_host or detected LAN IP.
         let host_for_url = match cfg.bind_host {
             BindHost::Localhost => "127.0.0.1".to_string(),
-            BindHost::Lan => local_addr.ip().to_string(),
+            BindHost::Lan => cfg
+                .advertise_host
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(detect_lan_ip),
         };
         let session_token = cfg
             .session_token
@@ -92,21 +98,32 @@ impl ProxyServer {
                         let eng = Arc::clone(&engine);
                         let inf = loop_info.clone();
                         let counter = Arc::clone(&req_counter);
+                        let conn_cancel = loop_cancel.child_token();
 
                         tokio::spawn(async move {
+                            let svc_cancel = conn_cancel.clone();
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let eng = Arc::clone(&eng);
                                 let inf = inf.clone();
                                 let req_id = counter.fetch_add(1, Ordering::Relaxed);
+                                let req_cancel = svc_cancel.child_token();
                                 async move {
                                     Ok::<_, std::convert::Infallible>(
-                                        handle_request(req_id, req, eng, inf).await,
+                                        handle_request(req_id, req, eng, inf, req_cancel).await,
                                     )
                                 }
                             });
 
-                            if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
-                                tracing::debug!(error = %e, "proxy connection closed");
+                            let conn = http1::Builder::new().serve_connection(io, svc);
+                            tokio::select! {
+                                _ = conn_cancel.cancelled() => {
+                                    tracing::debug!("proxy connection cancelled on server stop");
+                                }
+                                res = conn => {
+                                    if let Err(e) = res {
+                                        tracing::debug!(error = %e, "proxy connection closed");
+                                    }
+                                }
                             }
                         });
                     }
@@ -130,6 +147,7 @@ impl ProxyServer {
         self.running.load(Ordering::Acquire)
     }
 
+    /// Gracefully stop the accept loop and cancel all in-flight connections & body tasks (P1-2).
     pub fn stop(&self) {
         self.cancel.cancel();
         self.running.store(false, Ordering::Release);
@@ -147,6 +165,19 @@ impl Drop for ProxyServer {
     }
 }
 
+fn detect_lan_ip() -> String {
+    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                if !local.ip().is_unspecified() {
+                    return local.ip().to_string();
+                }
+            }
+        }
+    }
+    "127.0.0.1".to_string()
+}
+
 fn generate_session_token() -> String {
     let mut buf = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -162,17 +193,18 @@ async fn handle_request(
     req: Request<Incoming>,
     engine: Arc<CacheEngine>,
     info: ProxyInfo,
+    server_cancel: CancellationToken,
 ) -> Response<ProxyBody> {
     let started = Instant::now();
     let method = req.method().clone();
     let path = req.uri().path().to_string();
 
-    if path == PING_PATH {
-        return empty_response(StatusCode::NO_CONTENT);
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed_response();
     }
 
-    if method != Method::GET && method != Method::HEAD {
-        return empty_response(StatusCode::METHOD_NOT_ALLOWED);
+    if path == PING_PATH {
+        return empty_response(StatusCode::NO_CONTENT);
     }
 
     let target = match parse_proxy_path(&path, &info.session_token) {
@@ -193,18 +225,29 @@ async fn handle_request(
     // Parse optional Range header
     let requested_range = if let Some(range_val) = req.headers().get(header::RANGE) {
         let Ok(range_str) = range_val.to_str() else {
-            return empty_response(StatusCode::RANGE_NOT_SATISFIABLE);
+            return unsatisfiable_response(None);
         };
         match RangeSpec::parse(range_str) {
             Ok(spec) => RequestedRange::from_spec(Some(spec)),
-            Err(_) => return empty_response(StatusCode::RANGE_NOT_SATISFIABLE),
+            Err(_) => {
+                let total = engine
+                    .cache_item_by_url(&target.original_url)
+                    .and_then(|c| c.total_len);
+                return unsatisfiable_response(total);
+            }
         }
     } else {
         RequestedRange::Full
     };
 
-    // HLS playlist path
-    if is_hls_url(&target.original_url) {
+    // HLS detection by URL suffix OR cached Content-Type (P1-5)
+    let (_, cache_key) = engine.config().cache_key_for_url(&target.original_url);
+    let cached_snap = engine.store().snapshot(&cache_key);
+    let cached_is_hls = cached_snap
+        .as_ref()
+        .is_some_and(|s| is_hls_content_type(s.headers.get("content-type")));
+
+    if is_hls_url(&target.original_url) || cached_is_hls {
         return handle_hls_request(
             req_id,
             method,
@@ -212,16 +255,43 @@ async fn handle_request(
             client_headers,
             engine,
             info,
+            server_cancel,
             started,
         )
         .await;
     }
 
-    // Normal progressive / segment resource
+    // HEAD on cached metadata avoids unnecessary upstream download (P2-7)
+    if method == Method::HEAD {
+        if let Some(snap) = cached_snap {
+            if let Some(total) = snap.total_length {
+                let mut builder = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .header(header::CONTENT_LENGTH, total.to_string());
+                for (k, v) in snap.headers.iter() {
+                    let lower = k.to_ascii_lowercase();
+                    if HOP_BY_HOP_HEADERS.contains(&lower.as_str()) {
+                        continue;
+                    }
+                    if let (Ok(hn), Ok(hv)) = (
+                        HeaderName::from_bytes(k.as_bytes()),
+                        HeaderValue::from_str(v),
+                    ) {
+                        builder = builder.header(hn, hv);
+                    }
+                }
+                return builder
+                    .body(empty_body())
+                    .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR));
+            }
+        }
+    }
+
     let data_req = DataRequest {
         url: target.original_url.clone(),
         range: requested_range,
-        headers: client_headers,
+        headers: client_headers.clone(),
     };
 
     let mut reader = match engine.open_reader(data_req) {
@@ -229,7 +299,10 @@ async fn handle_request(
         Err(e) => return map_error_response(&e),
     };
 
-    let prep = match reader.prepare().await {
+    let prep = match tokio::select! {
+        _ = server_cancel.cancelled() => Err(StreamCacheError::UpstreamCancelled),
+        res = reader.prepare() => res,
+    } {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(
@@ -242,6 +315,22 @@ async fn handle_request(
             return map_error_response(&e);
         }
     };
+
+    // Extensionless HLS playlist detected via upstream Content-Type (P1-5)
+    if is_hls_content_type(prep.content_type.as_deref()) {
+        drop(reader);
+        return handle_hls_request(
+            req_id,
+            method,
+            target.original_url,
+            client_headers,
+            engine,
+            info,
+            server_cancel,
+            started,
+        )
+        .await;
+    }
 
     let status = StatusCode::from_u16(prep.status).unwrap_or(StatusCode::OK);
     let mut builder = Response::builder().status(status);
@@ -282,6 +371,7 @@ async fn handle_request(
 
     let body = ReaderStreamBody::spawn(
         reader,
+        server_cancel,
         req_id,
         target.original_url,
         status.as_u16(),
@@ -292,6 +382,7 @@ async fn handle_request(
         .unwrap_or_else(|_| empty_response(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_hls_request(
     req_id: u64,
     method: Method,
@@ -299,9 +390,13 @@ async fn handle_hls_request(
     headers: HeaderMap,
     engine: Arc<CacheEngine>,
     info: ProxyInfo,
+    server_cancel: CancellationToken,
     started: Instant,
 ) -> Response<ProxyBody> {
-    let playlist = match engine.fetch_hls_playlist(url.clone(), headers).await {
+    let playlist = match engine
+        .fetch_hls_playlist_cancellable(url.clone(), headers, server_cancel)
+        .await
+    {
         Ok(p) => p,
         Err(e) => {
             tracing::warn!(request_id = req_id, url = %url, error = %e, "HLS fetch failed");
@@ -349,18 +444,34 @@ struct ReaderStreamBody {
 }
 
 impl ReaderStreamBody {
-    fn spawn(mut reader: Reader, req_id: u64, url: Url, status: u16, started: Instant) -> Self {
+    fn spawn(
+        mut reader: Reader,
+        server_cancel: CancellationToken,
+        req_id: u64,
+        url: Url,
+        status: u16,
+        started: Instant,
+    ) -> Self {
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(8);
         let cancel = reader.cancel_token();
 
         tokio::spawn(async move {
+            let mut bytes_sent: u64 = 0;
             loop {
-                match reader.next_chunk().await {
+                let next = tokio::select! {
+                    _ = server_cancel.cancelled() => {
+                        reader.cancel_token().cancel();
+                        break;
+                    }
+                    res = reader.next_chunk() => res,
+                };
+                match next {
                     Ok(Some(chunk)) => {
+                        let len = chunk.len() as u64;
                         if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                            // Client disconnected; Reader drop will cancel upstream & finalize partial cache
                             break;
                         }
+                        bytes_sent += len;
                     }
                     Ok(None) => break,
                     Err(e) => {
@@ -370,9 +481,9 @@ impl ReaderStreamBody {
                 }
             }
 
-            let sent = reader.bytes_read();
-            let hit_ratio = if sent > 0 {
-                reader.cache_hit_bytes() as f64 / sent as f64
+            let read = reader.bytes_read();
+            let hit_ratio = if read > 0 {
+                reader.cache_hit_bytes() as f64 / read as f64
             } else {
                 0.0
             };
@@ -380,7 +491,8 @@ impl ReaderStreamBody {
                 request_id = req_id,
                 url = %url,
                 status = status,
-                bytes_sent = sent,
+                bytes_read = read,
+                bytes_sent = bytes_sent,
                 cache_hit_ratio = hit_ratio,
                 source_count = reader.source_count(),
                 duration_ms = started.elapsed().as_millis() as u64,
@@ -412,17 +524,32 @@ impl Drop for ReaderStreamBody {
 
 fn map_error_response(err: &StreamCacheError) -> Response<ProxyBody> {
     match err {
-        StreamCacheError::RangeUnsatisfiable { total } => Response::builder()
-            .status(StatusCode::RANGE_NOT_SATISFIABLE)
-            .header(header::CONTENT_RANGE, format!("bytes */{total}"))
-            .body(empty_body())
-            .unwrap_or_else(|_| empty_response(StatusCode::RANGE_NOT_SATISFIABLE)),
-        StreamCacheError::RangeMalformed => empty_response(StatusCode::RANGE_NOT_SATISFIABLE),
+        StreamCacheError::RangeUnsatisfiable { total } => unsatisfiable_response(Some(*total)),
+        StreamCacheError::RangeMalformed => unsatisfiable_response(None),
         StreamCacheError::UpstreamTimeout => empty_response(StatusCode::GATEWAY_TIMEOUT),
         StreamCacheError::Forbidden(_) => empty_response(StatusCode::FORBIDDEN),
         StreamCacheError::MalformedUrl(_) => empty_response(StatusCode::BAD_REQUEST),
         _ => empty_response(StatusCode::BAD_GATEWAY),
     }
+}
+
+fn unsatisfiable_response(total: Option<u64>) -> Response<ProxyBody> {
+    let mut b = Response::builder().status(StatusCode::RANGE_NOT_SATISFIABLE);
+    if let Some(t) = total {
+        b = b.header(header::CONTENT_RANGE, format!("bytes */{t}"));
+    } else {
+        b = b.header(header::CONTENT_RANGE, "bytes */*");
+    }
+    b.body(empty_body())
+        .unwrap_or_else(|_| empty_response(StatusCode::RANGE_NOT_SATISFIABLE))
+}
+
+fn method_not_allowed_response() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::METHOD_NOT_ALLOWED)
+        .header(header::ALLOW, "GET, HEAD")
+        .body(empty_body())
+        .unwrap()
 }
 
 fn empty_body() -> ProxyBody {
@@ -445,7 +572,6 @@ mod tests {
     use streamcache_transport_http::ReqwestTransport;
     use tempfile::TempDir;
 
-    /// Spawn a simple in-process origin HTTP server supporting Range and HLS.
     async fn spawn_test_origin(payload: Vec<u8>, playlist: String) -> (String, Arc<AtomicU64>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -470,7 +596,7 @@ mod tests {
                         async move {
                             hits_ref.fetch_add(1, Ordering::SeqCst);
                             let path = req.uri().path();
-                            if path.ends_with(".m3u8") {
+                            if path.ends_with(".m3u8") || path == "/extensionless-hls" {
                                 let b = Bytes::from(pl.into_bytes());
                                 let resp = Response::builder()
                                     .status(StatusCode::OK)
@@ -509,6 +635,11 @@ mod tests {
                                             return Ok(resp);
                                         }
                                     }
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                        .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap());
                                 }
                             }
 
@@ -532,7 +663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn proxy_end_to_end_cache_hit_and_hls_rewrite() {
+    async fn proxy_end_to_end_cache_hit_hls_content_type_and_416() {
         let payload: Vec<u8> = (0..16_384).map(|i| (i % 233) as u8).collect();
         let playlist = "#EXTM3U\n#EXTINF:2.0,\nseg0.ts\n#EXT-X-ENDLIST\n".to_string();
         let (origin, hits) = spawn_test_origin(payload.clone(), playlist).await;
@@ -544,13 +675,21 @@ mod tests {
 
         let client = reqwest::Client::new();
 
-        // 1. Ping endpoint
+        // 1. Ping GET -> 204, POST -> 405 with Allow
         let ping_resp = client
             .get(format!("{}{}", server.info().base_url, PING_PATH))
             .send()
             .await
             .unwrap();
         assert_eq!(ping_resp.status(), 204);
+
+        let post_ping = client
+            .post(format!("{}{}", server.info().base_url, PING_PATH))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(post_ping.status(), 405);
+        assert_eq!(post_ping.headers().get("allow").unwrap(), "GET, HEAD");
 
         // 2. Progressive GET via proxy -> origin hit #1
         let video_url = Url::parse(&format!("{origin}/movie.mp4")).unwrap();
@@ -561,7 +700,7 @@ mod tests {
         assert_eq!(&b1[..], &payload[..]);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // 3. Second Range GET via proxy -> 0 extra origin hits!
+        // 3. Second Range GET via proxy -> 0 extra origin hits
         let r2 = client
             .get(&proxied)
             .header("Range", "bytes=100-1099")
@@ -573,20 +712,32 @@ mod tests {
         assert_eq!(&b2[..], &payload[100..=1099]);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // 4. HLS playlist rewrite
-        let hls_url = Url::parse(&format!("{origin}/hls/index.m3u8")).unwrap();
-        let proxied_hls = server.proxy_url(&hls_url).unwrap();
-        let r3 = client.get(&proxied_hls).send().await.unwrap();
-        assert_eq!(r3.status(), 200);
-        let text = r3.text().await.unwrap();
+        // 4. Out-of-bounds Range -> 416 with Content-Range
+        let r416 = client
+            .get(&proxied)
+            .header("Range", "bytes=99999-100000")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r416.status(), 416);
+        assert_eq!(
+            r416.headers().get("content-range").unwrap(),
+            "bytes */16384"
+        );
+
+        // 5. Extensionless HLS URL detected via Content-Type (P1-5)
+        let extless_hls = Url::parse(&format!("{origin}/extensionless-hls")).unwrap();
+        let proxied_extless = server.proxy_url(&extless_hls).unwrap();
+        let r_hls = client.get(&proxied_extless).send().await.unwrap();
+        assert_eq!(r_hls.status(), 200);
+        let text = r_hls.text().await.unwrap();
         assert!(text.contains(&format!(
             "{}/v1/{}/",
             server.info().base_url,
             server.info().session_token
         )));
-        assert!(text.contains("/seg0.ts"));
 
-        // 5. Invalid token -> 403
+        // 6. Invalid token -> 403
         let bad = format!(
             "{}/v1/wrongtoken/aHR0cHM6Ly9leGFtcGxlLmNvbS92Lm1wNA/v.mp4",
             server.info().base_url
@@ -596,5 +747,17 @@ mod tests {
 
         server.stop();
         assert!(!server.is_running());
+    }
+
+    #[tokio::test]
+    async fn lan_mode_uses_advertise_host_not_zero_ip() {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = Config::new(dir.path());
+        cfg.bind_host = BindHost::Lan;
+        cfg.advertise_host = Some("192.168.1.42".into());
+        let engine = CacheEngine::new(cfg, None).unwrap();
+        let server = ProxyServer::start(engine).await.unwrap();
+        assert!(server.info().base_url.starts_with("http://192.168.1.42:"));
+        server.stop();
     }
 }

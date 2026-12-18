@@ -32,8 +32,9 @@ streamcache-proxy (tokio + hyper 1.x)
 | Crate | 职责 |
 |---|---|
 | `streamcache-core` | 纯逻辑核心：`ByteRange`、`RangeSet`、`SourcePlan`、代理路由编码、HLS 解析/改写、`Transport` trait、`Config`、`StreamCacheError`；零 HTTP Server 与平台依赖。 |
-| `streamcache-cache` | 稀疏 `<offset>.seg` 分片落盘（`pwrite`/`pread`）、原子元数据持久化、崩溃恢复与损坏隔离、LRU 淘汰、可选 `complete.data` 合并。 |
-| `streamcache-engine` | `CacheEngine`、`Reader`、有界通道背压（`FlowControl::{Continue, Pause}`）、顺序拼接与预取、普通资源与 HLS VOD 预加载。 |
+| `streamcache-cache` | 稀疏 `<offset>.seg` 分片落盘（`pwrite`/`pread`）、唯一临时文件写租约、零拷贝重叠区间拆分、基于 generation 的去抖元数据持久化、崩溃恢复与 LRU 淘汰。 |
+| `streamcache-downloader` | 单一下载协调层 `DownloadCoordinator`（single-flight）、真实字节计费 `FlowGate` 背压、统一上游响应校验、分块 idle 超时与后台落盘预取。 |
+| `streamcache-engine` | `CacheEngine` 门面、纯状态机 `Reader`、`HlsService`（重定向 `final_url` 与直播 TTL）、基于 `JoinSet` 的结构化预加载。 |
 | `streamcache-proxy` | 基于 `tokio` + `hyper 1.x` 的本地 HTTP/1.1 代理：延迟响应头、hop-by-hop 头过滤、流式 `Body`、客户端断开即取消上游。 |
 | `streamcache-uniffi` | UniFFI 跨语言门面（`StreamCacheEngine`、`TransportCallback`、`LoaderHandleFfi`），入口 `catch_unwind` 防止 panic 跨 FFI。 |
 | `streamcache-transport-http` | 可选 `reqwest` `Transport`，用于 CLI、桌面端与集成测试。 |

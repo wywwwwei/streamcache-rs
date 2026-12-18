@@ -5,16 +5,18 @@ import UIKit
 
 /// `URLSession`-backed `TransportCallback` implementation for iOS and macOS.
 ///
-/// Preserves system ATS policies, system HTTP/SOCKS proxies, TLS trust evaluation,
-/// HTTP/3 / multipath networking, and iOS background task assertion while keeping
-/// all disk I/O and local proxy streaming inside Rust.
+/// Implements epoch-based Pause/Resume (eliminating lost wakeups when `resumeRequest`
+/// races with `didReceive data -> .pause`), honors `followRedirects`, and guarantees
+/// exactly-once `transportOnComplete` delivery including on cancel and non-HTTP responses.
 public final class URLSessionTransport: NSObject, TransportCallback, @unchecked Sendable {
     private let lock = NSLock()
     private weak var cache: StreamCacheEngine?
     private var session: URLSession!
     private var tasksByRequestId: [UInt64: URLSessionDataTask] = [:]
     private var requestIdByTaskId: [Int: UInt64] = [:]
+    private var followRedirectsByTaskId: [Int: Bool] = [:]
     private var pausedRequestIds: Set<UInt64> = []
+    private var resumeEpochByRequestId: [UInt64: UInt64] = [:]
 
     #if canImport(UIKit)
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -35,12 +37,15 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
         self.session = URLSession(configuration: cfg, delegate: self, delegateQueue: queue)
     }
 
+    /// Breaks the `URLSession` ↔ delegate retain cycle and cancels all active tasks.
     public func invalidate() {
         lock.lock()
         let tasks = Array(tasksByRequestId.values)
         tasksByRequestId.removeAll()
         requestIdByTaskId.removeAll()
+        followRedirectsByTaskId.removeAll()
         pausedRequestIds.removeAll()
+        resumeEpochByRequestId.removeAll()
         lock.unlock()
 
         tasks.forEach { $0.cancel() }
@@ -79,6 +84,8 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
         lock.lock()
         tasksByRequestId[requestId] = task
         requestIdByTaskId[task.taskIdentifier] = requestId
+        followRedirectsByTaskId[task.taskIdentifier] = request.followRedirects
+        resumeEpochByRequestId[requestId] = 0
         let activeCount = tasksByRequestId.count
         lock.unlock()
 
@@ -89,23 +96,21 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
     }
 
     public func cancelRequest(requestId: UInt64) {
+        // Keep `requestIdByTaskId` intact until `didCompleteWithError` fires so
+        // `transportOnComplete("cancelled")` is guaranteed to be delivered once (P1-6).
         lock.lock()
-        let task = tasksByRequestId.removeValue(forKey: requestId)
-        if let t = task {
-            requestIdByTaskId.removeValue(forKey: t.taskIdentifier)
-        }
+        let task = tasksByRequestId[requestId]
         pausedRequestIds.remove(requestId)
-        let remaining = tasksByRequestId.count
+        resumeEpochByRequestId[requestId] = (resumeEpochByRequestId[requestId] ?? 0) &+ 1
         lock.unlock()
 
         task?.cancel()
-        if remaining == 0 {
-            endBackgroundTaskIfNeeded()
-        }
     }
 
     public func resumeRequest(requestId: UInt64) {
         lock.lock()
+        // Always bump epoch so a concurrent `didReceive data -> .pause` sees the wakeup (P0-1)
+        resumeEpochByRequestId[requestId] = (resumeEpochByRequestId[requestId] ?? 0) &+ 1
         let task = tasksByRequestId[requestId]
         let wasPaused = pausedRequestIds.remove(requestId) != nil
         lock.unlock()
@@ -142,9 +147,6 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
     private func cancelAllActiveTasks() {
         lock.lock()
         let all = Array(tasksByRequestId.values)
-        tasksByRequestId.removeAll()
-        requestIdByTaskId.removeAll()
-        pausedRequestIds.removeAll()
         lock.unlock()
         all.forEach { $0.cancel() }
     }
@@ -155,6 +157,19 @@ public final class URLSessionTransport: NSObject, TransportCallback, @unchecked 
 extension URLSessionTransport: URLSessionDataDelegate {
     public func urlSession(
         _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        lock.lock()
+        let follow = followRedirectsByTaskId[task.taskIdentifier] ?? true
+        lock.unlock()
+        completionHandler(follow ? request : nil)
+    }
+
+    public func urlSession(
+        _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
@@ -163,7 +178,12 @@ extension URLSessionTransport: URLSessionDataDelegate {
         let requestId = requestIdByTaskId[dataTask.taskIdentifier]
         lock.unlock()
 
-        guard let requestId, let httpResp = response as? HTTPURLResponse else {
+        guard let requestId else {
+            completionHandler(.cancel)
+            return
+        }
+
+        guard let httpResp = response as? HTTPURLResponse else {
             completionHandler(.cancel)
             return
         }
@@ -186,24 +206,34 @@ extension URLSessionTransport: URLSessionDataDelegate {
     public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
         let requestId = requestIdByTaskId[dataTask.taskIdentifier]
+        let beforeEpoch = requestId.flatMap { resumeEpochByRequestId[$0] } ?? 0
         lock.unlock()
 
         guard let requestId, let cache else { return }
         let fc = cache.transportOnChunk(requestId: requestId, data: data)
         if fc == .pause {
             lock.lock()
-            pausedRequestIds.insert(requestId)
+            // Only suspend if no concurrent resumeRequest() bumped the epoch (P0-1)
+            let currentEpoch = resumeEpochByRequestId[requestId] ?? 0
+            let shouldSuspend = (currentEpoch == beforeEpoch) && (tasksByRequestId[requestId] != nil)
+            if shouldSuspend {
+                pausedRequestIds.insert(requestId)
+            }
             lock.unlock()
-            dataTask.suspend()
+            if shouldSuspend {
+                dataTask.suspend()
+            }
         }
     }
 
     public func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
         let requestId = requestIdByTaskId.removeValue(forKey: task.taskIdentifier)
+        followRedirectsByTaskId.removeValue(forKey: task.taskIdentifier)
         if let id = requestId {
             tasksByRequestId.removeValue(forKey: id)
             pausedRequestIds.remove(id)
+            resumeEpochByRequestId.removeValue(forKey: id)
         }
         let remaining = tasksByRequestId.count
         lock.unlock()

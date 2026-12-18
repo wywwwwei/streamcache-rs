@@ -12,6 +12,7 @@ description = "CLI for running the local streamcache-rs proxy, inspecting cache,
 bytes.workspace = true
 clap.workspace = true
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true

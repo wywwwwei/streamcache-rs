@@ -2,16 +2,14 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use streamcache_cache::{CacheStore, SegmentWriter, WorkingGuard, FILE_READ_CHUNK_SIZE};
+use streamcache_cache::{CacheStore, WorkingGuard, FILE_READ_CHUNK_SIZE};
 use streamcache_core::{
     plan_sources, ByteRange, Config, ContentRange, HeaderMap, NetworkRange, RequestedRange,
-    SourcePlan, StreamCacheError, Transport, UpstreamRequest, UpstreamResponseMeta,
-    FORWARDED_REQUEST_HEADERS,
+    SourcePlan, StreamCacheError, Transport,
 };
+use streamcache_downloader::{DownloadCoordinator, JobSpec, JobSubscription};
 use tokio_util::sync::CancellationToken;
 use url::Url;
-
-use crate::network_stream::NetworkStream;
 
 /// Client request passed into `CacheEngine::open_reader`.
 #[derive(Debug, Clone)]
@@ -33,60 +31,62 @@ pub struct PreparedResponse {
     pub passthrough: bool,
 }
 
-/// Streaming reader that stitches `File` and `Network` sources in strict byte
-/// order, writes downloaded gaps to `CacheStore`, and supports prefetch + cancel.
+/// Sequential streaming reader backed by `CacheStore` and `DownloadCoordinator`.
+///
+/// All upstream validation, write leases, single-flight deduplication, and
+/// background prefetch-to-disk are delegated to `DownloadCoordinator`.
 pub struct Reader {
     config: Arc<Config>,
     store: Arc<CacheStore>,
+    coordinator: Arc<DownloadCoordinator>,
     transport: Option<Arc<dyn Transport>>,
     key: String,
+    canonical_url: Url,
     request: DataRequest,
     _guard: WorkingGuard,
     cancel: CancellationToken,
 
-    // Planning & execution state
+    // Sequential plan execution state
     plans: Vec<SourcePlan>,
     plan_index: usize,
     prepared: Option<PreparedResponse>,
-    active_file_cursor: Option<(u64, u64)>, // (current_offset, end_inclusive)
-    active_net: Option<ActiveNetwork>,
-    prefetched: BTreeMap<usize, NetworkStream>,
-    passthrough_stream: Option<NetworkStream>,
+    pending_subs: BTreeMap<usize, JobSubscription>,
+    active_source: Option<ActiveSource>,
     bytes_read: u64,
     cache_hit_bytes: u64,
 }
 
-struct ActiveNetwork {
-    stream: NetworkStream,
-    writer: Option<SegmentWriter>,
-    remaining_to_deliver: Option<u64>,
+enum ActiveSource {
+    File { cursor: u64, end: u64 },
+    Network(Box<JobSubscription>),
 }
 
 impl Reader {
     pub(crate) fn new(
         config: Arc<Config>,
         store: Arc<CacheStore>,
+        coordinator: Arc<DownloadCoordinator>,
         transport: Option<Arc<dyn Transport>>,
         request: DataRequest,
     ) -> Result<Self, StreamCacheError> {
-        let (canonical, key) = config.cache_key_for_url(&request.url);
-        let guard = store.acquire_working(&key, &canonical);
+        let (canonical_url, key) = config.cache_key_for_url(&request.url);
+        let guard = store.acquire_working(&key, &canonical_url);
 
         Ok(Self {
             config,
             store,
+            coordinator,
             transport,
             key,
+            canonical_url,
             request,
             _guard: guard,
             cancel: CancellationToken::new(),
             plans: Vec::new(),
             plan_index: 0,
             prepared: None,
-            active_file_cursor: None,
-            active_net: None,
-            prefetched: BTreeMap::new(),
-            passthrough_stream: None,
+            pending_subs: BTreeMap::new(),
+            active_source: None,
             bytes_read: 0,
             cache_hit_bytes: 0,
         })
@@ -108,42 +108,61 @@ impl Reader {
         self.plans.len()
     }
 
-    fn channel_slots(&self) -> usize {
-        // Approximate 32 KiB per chunk
-        (self.config.stream_buffer_high_water / (32 * 1024)).max(2)
-    }
-
-    fn build_upstream_headers(&self) -> HeaderMap {
-        let mut out = HeaderMap::new();
-        for (k, v) in self.request.headers.iter() {
-            let lower = k.to_ascii_lowercase();
-            if FORWARDED_REQUEST_HEADERS.contains(&lower.as_str()) {
-                out.insert(k.to_string(), v.to_string());
-            }
-        }
-        for (k, v) in &self.config.extra_request_headers {
-            out.insert(k.clone(), v.clone());
-        }
-        out
-    }
-
-    fn start_network_stream(&self, range: NetworkRange) -> Result<NetworkStream, StreamCacheError> {
+    async fn activate_network_source(
+        &self,
+        range: NetworkRange,
+    ) -> Result<JobSubscription, StreamCacheError> {
         let transport = self
             .transport
             .as_ref()
             .ok_or_else(|| StreamCacheError::Transport("no transport configured".into()))?;
-        let req = UpstreamRequest {
-            url: self.request.url.clone(),
-            headers: self.build_upstream_headers(),
-            range: range.to_range_spec(),
-            timeout_ms: self.config.download_timeout_ms,
-            follow_redirects: true,
+        let spec = JobSpec {
+            cache_key: self.key.clone(),
+            canonical_url: self.canonical_url.clone(),
+            request_url: self.request.url.clone(),
+            range,
+            headers: self.request.headers.clone(),
+            persist: true,
         };
-        NetworkStream::start(transport.as_ref(), req, self.channel_slots())
+        self.coordinator
+            .submit(Arc::clone(transport), spec, self.cancel.clone())
+            .await
     }
 
-    /// Resolve response headers and total length before sending any HTTP headers
-    /// to the downstream player (deferred response headers).
+    fn trigger_prefetch(&self, from_index: usize) {
+        let max_prefetch = self.config.max_prefetch_network_sources as usize;
+        if max_prefetch == 0 {
+            return;
+        }
+        let Some(transport) = self.transport.as_ref() else {
+            return;
+        };
+        let mut started = 0usize;
+        for idx in from_index..self.plans.len() {
+            if started >= max_prefetch {
+                break;
+            }
+            if self.pending_subs.contains_key(&idx) {
+                continue;
+            }
+            if let SourcePlan::Network { range } = self.plans[idx] {
+                let spec = JobSpec {
+                    cache_key: self.key.clone(),
+                    canonical_url: self.canonical_url.clone(),
+                    request_url: self.request.url.clone(),
+                    range,
+                    headers: self.request.headers.clone(),
+                    persist: true,
+                };
+                self.coordinator.prefetch(Arc::clone(transport), spec);
+                started += 1;
+            }
+        }
+    }
+
+    /// Resolve response headers and total length before sending HTTP headers
+    /// downstream (deferred response headers). Uses a single activation path
+    /// shared with `next_chunk()` (fixes P0-3 and P0-4).
     pub async fn prepare(&mut self) -> Result<PreparedResponse, StreamCacheError> {
         if let Some(ref prep) = self.prepared {
             return Ok(prep.clone());
@@ -185,13 +204,20 @@ impl Reader {
                 total,
                 &snap.headers,
             );
-            // Kick off prefetch for first network source(s) if any
-            self.trigger_prefetch(0);
+            // Only prefetch if there actually ARE network sources in the plan (P1-3)
+            if self
+                .plans
+                .iter()
+                .any(|p| matches!(p, SourcePlan::Network { .. }))
+            {
+                self.trigger_prefetch(0);
+            }
             self.prepared = Some(prep.clone());
             return Ok(prep);
         }
 
-        // Case 3: Total length unknown — must wait for the first network source response
+        // Case 3: Total length unknown — activate the first network source once
+        // and stash its already-validated JobSubscription for next_chunk() (fixes P0-4!)
         let first_net_idx = self
             .plans
             .iter()
@@ -205,151 +231,87 @@ impl Reader {
             _ => unreachable!(),
         };
 
-        let mut stream = self.start_network_stream(net_range)?;
-        let meta = tokio::select! {
-            _ = self.cancel.cancelled() => {
-                stream.cancel();
-                return Err(StreamCacheError::UpstreamCancelled);
-            }
-            res = stream.wait_response(self.config.download_timeout_ms) => res?,
+        let sub = self.activate_network_source(net_range).await?;
+        let validated = match &sub {
+            JobSubscription::Live { validated, .. }
+            | JobSubscription::WaitCached { validated, .. } => validated.clone(),
         };
 
-        // Validate HTTP status
-        if meta.status != 200 && meta.status != 206 {
-            return Err(StreamCacheError::UpstreamStatus(meta.status));
-        }
-
-        // Validate Content-Type whitelist
-        let ct = meta.content_type().map(str::to_string);
-        if !self.config.is_content_type_acceptable(ct.as_deref()) {
-            if self.config.passthrough_unaccepted {
-                let total = derive_total_length(&meta);
-                let prep = PreparedResponse {
-                    status: meta.status,
-                    total_length: total,
-                    content_range: meta.content_range,
-                    content_length: meta.content_length,
-                    headers: meta.headers.clone(),
-                    content_type: ct,
-                    passthrough: true,
-                };
-                self.passthrough_stream = Some(stream);
-                self.prepared = Some(prep.clone());
-                return Ok(prep);
+        let prep = if validated.passthrough {
+            PreparedResponse {
+                status: validated.status,
+                total_length: validated.total_length,
+                content_range: validated.content_range,
+                content_length: validated.stream_len,
+                headers: validated.headers.clone(),
+                content_type: validated.content_type.clone(),
+                passthrough: true,
+            }
+        } else if let Some(total) = validated.total_length {
+            let resolved = self
+                .request
+                .range
+                .resolve(total)?
+                .ok_or(StreamCacheError::RangeUnsatisfiable { total })?;
+            build_prepared_from_known(
+                self.request.range.is_partial(),
+                resolved,
+                total,
+                &validated.headers,
+            )
+        } else {
+            // Total still unknown (e.g. 206 bytes X-Y/* or chunked 200)
+            let total_planned_len = if first_net_idx == 0 {
+                validated.stream_len
             } else {
-                stream.cancel();
-                return Err(StreamCacheError::UnacceptableContentType(
-                    ct.unwrap_or_else(|| "unknown".into()),
-                ));
-            }
-        }
-
-        // Check RangeNotSupported: requested non-zero start, upstream replied 200 without Content-Range
-        if meta.status == 200 && meta.content_range.is_none() {
-            let requested_nonzero = match net_range {
-                NetworkRange::Closed(r) => r.start > 0,
-                NetworkRange::OpenEnded { start } => start > 0,
-                NetworkRange::Suffix(_) => true,
-                NetworkRange::Full => false,
+                // Sum prefix file bytes + network stream_len if known
+                let prefix_bytes: u64 = self.plans[..first_net_idx]
+                    .iter()
+                    .map(|p| match p {
+                        SourcePlan::File { range } => range.len(),
+                        SourcePlan::Network { .. } => 0,
+                    })
+                    .sum();
+                validated.stream_len.map(|l| prefix_bytes.saturating_add(l))
             };
-            if requested_nonzero {
-                stream.cancel();
-                return Err(StreamCacheError::RangeNotSupported);
-            }
-        }
-
-        let total = derive_total_length(&meta);
-        self.store
-            .update_response_meta(&self.key, total, Some(&meta.final_url), &meta.headers)?;
-
-        // Determine resolved byte range for this response
-        let resolved_range = if let Some(cr) = meta.content_range {
-            Some(cr.range)
-        } else if let Some(t) = total {
-            self.request.range.resolve(t)?
-        } else {
-            None
-        };
-
-        // Reconcile the first network plan's concrete offset/length
-        let seg_offset = match meta.content_range {
-            Some(cr) => cr.range.start,
-            None => match net_range {
-                NetworkRange::Closed(r) => r.start,
-                NetworkRange::OpenEnded { start } => start,
-                NetworkRange::Full | NetworkRange::Suffix(_) => 0,
-            },
-        };
-        let seg_expected = meta
-            .content_range
-            .map(|cr| cr.range.len())
-            .or(meta.content_length);
-
-        if let Some(len) = seg_expected {
-            if len > 0 {
-                self.plans[first_net_idx] = SourcePlan::Network {
-                    range: NetworkRange::Closed(ByteRange {
-                        start: seg_offset,
-                        end: seg_offset + len - 1,
-                    }),
-                };
-            }
-        }
-
-        // Stash the already-opened stream so next_chunk() uses it directly
-        if first_net_idx == 0 {
-            let writer = self
-                .store
-                .create_segment_writer(&self.key, seg_offset, seg_expected)?;
-            self.active_net = Some(ActiveNetwork {
-                stream,
-                writer: Some(writer),
-                remaining_to_deliver: seg_expected,
-            });
-            self.plan_index = 1;
-        } else {
-            self.prefetched.insert(first_net_idx, stream);
-        }
-
-        let prep = match (resolved_range, total) {
-            (Some(r), Some(t)) => {
-                build_prepared_from_known(self.request.range.is_partial(), r, t, &meta.headers)
-            }
-            _ => PreparedResponse {
-                status: meta.status,
-                total_length: total,
-                content_range: meta.content_range,
-                content_length: meta.content_length,
-                headers: meta.headers.clone(),
-                content_type: ct,
+            let content_range = if self.request.range.is_partial() {
+                if first_net_idx == 0 {
+                    validated.content_range
+                } else if let (Some(SourcePlan::File { range: first_r }), Some(cr)) =
+                    (self.plans.first(), validated.content_range)
+                {
+                    Some(ContentRange {
+                        range: ByteRange {
+                            start: first_r.start,
+                            end: cr.range.end,
+                        },
+                        total: cr.total,
+                    })
+                } else {
+                    validated.content_range
+                }
+            } else {
+                None
+            };
+            PreparedResponse {
+                status: if self.request.range.is_partial() {
+                    206
+                } else {
+                    validated.status
+                },
+                total_length: validated.total_length,
+                content_range,
+                content_length: total_planned_len,
+                headers: validated.headers.clone(),
+                content_type: validated.content_type.clone(),
                 passthrough: false,
-            },
+            }
         };
 
+        // Store validated subscription so next_chunk() never waits for headers twice!
+        self.pending_subs.insert(first_net_idx, sub);
         self.prepared = Some(prep.clone());
         Ok(prep)
-    }
-
-    fn trigger_prefetch(&mut self, from_index: usize) {
-        let max_prefetch = self.config.max_prefetch_network_sources as usize;
-        if max_prefetch == 0 {
-            return;
-        }
-        let mut started = self.prefetched.len();
-        for idx in from_index..self.plans.len() {
-            if started >= max_prefetch {
-                break;
-            }
-            if self.prefetched.contains_key(&idx) {
-                continue;
-            }
-            if let SourcePlan::Network { range } = self.plans[idx] {
-                if let Ok(stream) = self.start_network_stream(range) {
-                    self.prefetched.insert(idx, stream);
-                    started += 1;
-                }
-            }
-        }
     }
 
     /// Read the next chunk of bytes in strict sequential order. Returns `Ok(None)` at EOF.
@@ -358,104 +320,83 @@ impl Reader {
             return Err(StreamCacheError::UpstreamCancelled);
         }
 
-        // Passthrough mode (unaccepted content type when passthrough_unaccepted=true)
-        if let Some(ref mut stream) = self.passthrough_stream {
-            let next = tokio::select! {
-                _ = self.cancel.cancelled() => return Err(StreamCacheError::UpstreamCancelled),
-                res = stream.next_chunk() => res?,
-            };
-            if let Some(ref b) = next {
-                self.bytes_read += b.len() as u64;
-            }
-            return Ok(next);
-        }
-
         loop {
-            // 1. Continue active File source
-            if let Some((cursor, end)) = self.active_file_cursor {
-                if cursor <= end {
-                    let chunk_end = (cursor + FILE_READ_CHUNK_SIZE as u64 - 1).min(end);
-                    let data = self
-                        .store
-                        .read_range(
-                            self.key.clone(),
-                            ByteRange {
-                                start: cursor,
-                                end: chunk_end,
-                            },
-                        )
-                        .await?;
-                    let next_cursor = chunk_end.saturating_add(1);
-                    if next_cursor > end {
-                        self.active_file_cursor = None;
-                    } else {
-                        self.active_file_cursor = Some((next_cursor, end));
-                    }
-                    self.bytes_read += data.len() as u64;
-                    self.cache_hit_bytes += data.len() as u64;
-                    return Ok(Some(data));
-                } else {
-                    self.active_file_cursor = None;
-                }
-            }
-
-            // 2. Continue active Network source
-            if let Some(mut active) = self.active_net.take() {
-                let next = tokio::select! {
-                    _ = self.cancel.cancelled() => {
-                        active.stream.cancel();
-                        if let Some(w) = active.writer.take() {
-                            let _ = w.finalize(false);
+            match self.active_source.take() {
+                Some(ActiveSource::File { cursor, end }) => {
+                    if cursor <= end {
+                        let chunk_end = cursor
+                            .saturating_add(FILE_READ_CHUNK_SIZE as u64 - 1)
+                            .min(end);
+                        let data = self
+                            .store
+                            .read_range(
+                                self.key.clone(),
+                                ByteRange {
+                                    start: cursor,
+                                    end: chunk_end,
+                                },
+                            )
+                            .await?;
+                        let next_cursor = chunk_end.saturating_add(1);
+                        if next_cursor <= end {
+                            self.active_source = Some(ActiveSource::File {
+                                cursor: next_cursor,
+                                end,
+                            });
                         }
-                        return Err(StreamCacheError::UpstreamCancelled);
+                        self.bytes_read += data.len() as u64;
+                        self.cache_hit_bytes += data.len() as u64;
+                        return Ok(Some(data));
                     }
-                    res = active.stream.next_chunk() => res,
-                };
-
-                match next {
-                    Ok(Some(mut chunk)) => {
-                        if let Some(ref mut rem) = active.remaining_to_deliver {
-                            if *rem == 0 {
-                                // Discard any excess bytes beyond planned segment
-                                if let Some(w) = active.writer.take() {
-                                    let _ = w.finalize(true);
-                                }
-                                active.stream.cancel();
+                }
+                Some(ActiveSource::Network(mut sub)) => match sub.as_mut() {
+                    JobSubscription::Live { rx, .. } => {
+                        let next = tokio::select! {
+                            _ = self.cancel.cancelled() => return Err(StreamCacheError::UpstreamCancelled),
+                            item = rx.recv() => item,
+                        };
+                        match next {
+                            Some(Ok(chunk)) => {
+                                self.bytes_read += chunk.len() as u64;
+                                self.active_source = Some(ActiveSource::Network(sub));
+                                return Ok(Some(chunk));
+                            }
+                            Some(Err(e)) => return Err(e),
+                            None => {
+                                // Current network source finished cleanly
+                                self.trigger_prefetch(self.plan_index);
                                 continue;
                             }
-                            if (chunk.len() as u64) > *rem {
-                                chunk = chunk.slice(..(*rem as usize));
-                            }
-                            *rem -= chunk.len() as u64;
                         }
-
-                        if let Some(ref mut writer) = active.writer {
-                            writer.write_chunk(chunk.clone()).await?;
-                        }
-                        self.bytes_read += chunk.len() as u64;
-                        self.active_net = Some(active);
-                        return Ok(Some(chunk));
                     }
-                    Ok(None) => {
-                        if let Some(w) = active.writer.take() {
-                            let is_complete =
-                                active.remaining_to_deliver.map(|r| r == 0).unwrap_or(true);
-                            w.finalize(is_complete)?;
+                    JobSubscription::WaitCached { done_rx, range, .. } => {
+                        // Wait for single-flight job to commit to disk, then switch to File reading
+                        let mut rx = done_rx.clone();
+                        loop {
+                            if let Some(res) = rx.borrow().clone() {
+                                res?;
+                                break;
+                            }
+                            tokio::select! {
+                                _ = self.cancel.cancelled() => return Err(StreamCacheError::UpstreamCancelled),
+                                changed = rx.changed() => {
+                                    if changed.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
                         }
-                        // Trigger prefetch for subsequent network sources
-                        self.trigger_prefetch(self.plan_index);
+                        self.active_source = Some(ActiveSource::File {
+                            cursor: range.start,
+                            end: range.end,
+                        });
                         continue;
                     }
-                    Err(e) => {
-                        if let Some(w) = active.writer.take() {
-                            let _ = w.finalize(false);
-                        }
-                        return Err(e);
-                    }
-                }
+                },
+                None => {}
             }
 
-            // 3. Advance to next planned source
+            // Advance to next planned source
             if self.plan_index >= self.plans.len() {
                 return Ok(None);
             }
@@ -466,62 +407,36 @@ impl Reader {
 
             match plan {
                 SourcePlan::File { range } => {
-                    self.active_file_cursor = Some((range.start, range.end));
+                    self.active_source = Some(ActiveSource::File {
+                        cursor: range.start,
+                        end: range.end,
+                    });
                     self.trigger_prefetch(self.plan_index);
                 }
                 SourcePlan::Network { range } => {
-                    let mut stream = match self.prefetched.remove(&idx) {
-                        Some(s) => s,
-                        None => self.start_network_stream(range)?,
-                    };
+                    // Check if already activated during prepare() (P0-4)
+                    if let Some(sub) = self.pending_subs.remove(&idx) {
+                        self.active_source = Some(ActiveSource::Network(Box::new(sub)));
+                        self.trigger_prefetch(self.plan_index);
+                        continue;
+                    }
 
-                    let meta = tokio::select! {
-                        _ = self.cancel.cancelled() => {
-                            stream.cancel();
-                            return Err(StreamCacheError::UpstreamCancelled);
+                    // Check if background prefetch already cached this exact gap on disk! (P1-3)
+                    if let NetworkRange::Closed(want) = range {
+                        if let Some(snap) = self.store.snapshot(&self.key) {
+                            if snap.range_set.covers(want) {
+                                self.active_source = Some(ActiveSource::File {
+                                    cursor: want.start,
+                                    end: want.end,
+                                });
+                                self.trigger_prefetch(self.plan_index);
+                                continue;
+                            }
                         }
-                        res = stream.wait_response(self.config.download_timeout_ms) => res?,
-                    };
-
-                    if meta.status != 200 && meta.status != 206 {
-                        return Err(StreamCacheError::UpstreamStatus(meta.status));
                     }
 
-                    if let Some(total) = derive_total_length(&meta) {
-                        self.store.update_response_meta(
-                            &self.key,
-                            Some(total),
-                            Some(&meta.final_url),
-                            &meta.headers,
-                        )?;
-                    }
-
-                    let (seg_offset, expected) = match range {
-                        NetworkRange::Closed(r) => (r.start, Some(r.len())),
-                        NetworkRange::OpenEnded { start } => (
-                            start,
-                            meta.content_range
-                                .map(|cr| cr.range.len())
-                                .or(meta.content_length),
-                        ),
-                        NetworkRange::Full => (0, meta.content_length),
-                        NetworkRange::Suffix(_) => (
-                            meta.content_range.map(|cr| cr.range.start).unwrap_or(0),
-                            meta.content_range
-                                .map(|cr| cr.range.len())
-                                .or(meta.content_length),
-                        ),
-                    };
-
-                    let writer = self
-                        .store
-                        .create_segment_writer(&self.key, seg_offset, expected)?;
-
-                    self.active_net = Some(ActiveNetwork {
-                        stream,
-                        writer: Some(writer),
-                        remaining_to_deliver: expected,
-                    });
+                    let sub = self.activate_network_source(range).await?;
+                    self.active_source = Some(ActiveSource::Network(Box::new(sub)));
                     self.trigger_prefetch(self.plan_index);
                 }
             }
@@ -532,31 +447,7 @@ impl Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         self.cancel.cancel();
-        if let Some(ref mut active) = self.active_net {
-            active.stream.cancel();
-            if let Some(w) = active.writer.take() {
-                let _ = w.finalize(false);
-            }
-        }
-        for stream in self.prefetched.values() {
-            stream.cancel();
-        }
-        if let Some(ref stream) = self.passthrough_stream {
-            stream.cancel();
-        }
     }
-}
-
-fn derive_total_length(meta: &UpstreamResponseMeta) -> Option<u64> {
-    if let Some(cr) = meta.content_range {
-        if let Some(t) = cr.total {
-            return Some(t);
-        }
-    }
-    if meta.status == 200 {
-        return meta.content_length;
-    }
-    None
 }
 
 fn build_prepared_from_known(

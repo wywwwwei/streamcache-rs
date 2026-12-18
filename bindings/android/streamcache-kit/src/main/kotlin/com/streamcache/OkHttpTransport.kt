@@ -18,8 +18,9 @@ import kotlin.concurrent.withLock
 /**
  * OkHttp-backed [TransportCallback] implementation for Android.
  *
- * Streams response body chunks (32 KiB) into Rust and honors [FlowControlFfi.PAUSE]
- * by parking the OkHttp reader loop until [resumeRequest] or [cancelRequest] fires.
+ * Implements epoch-based Pause/Resume (preventing lost wakeups when [resumeRequest]
+ * races with `transportOnChunk -> PAUSE`), respects [UpstreamRequestFfi.followRedirects],
+ * and applies per-request idle/read timeouts.
  */
 class OkHttpTransport(
     private val cache: StreamCacheEngine,
@@ -32,7 +33,7 @@ class OkHttpTransport(
     private class ActiveRequest(val call: Call) {
         val lock = ReentrantLock()
         val resumed = lock.newCondition()
-        @Volatile var paused: Boolean = false
+        var resumeEpoch: Long = 0L
         @Volatile var cancelled: Boolean = false
     }
 
@@ -52,7 +53,9 @@ class OkHttpTransport(
         }
 
         val perReqClient = client.newBuilder()
-            .readTimeout(request.timeoutMs.toLong().coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+            .followRedirects(request.followRedirects)
+            .followSslRedirects(request.followRedirects)
+            .readTimeout(request.idleTimeoutMs.toLong().coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
             .build()
 
         val call = perReqClient.newCall(reqBuilder.build())
@@ -89,22 +92,19 @@ class OkHttpTransport(
                     val buf = ByteArray(32 * 1024)
                     try {
                         while (!state.cancelled) {
-                            // Honor backpressure pause
-                            if (state.paused) {
-                                state.lock.withLock {
-                                    while (state.paused && !state.cancelled) {
-                                        state.resumed.await()
-                                    }
-                                }
-                                if (state.cancelled) break
-                            }
-
                             val read = source.read(buf)
                             if (read == -1) break
                             val chunk = if (read == buf.size) buf.copyOf() else buf.copyOf(read)
+
+                            // Capture epoch BEFORE transportOnChunk so racing resumeRequest() is never lost (P0-1)
+                            val beforeEpoch = state.lock.withLock { state.resumeEpoch }
                             val fc = cache.transportOnChunk(requestId, chunk)
                             if (fc == FlowControlFfi.PAUSE) {
-                                state.lock.withLock { state.paused = true }
+                                state.lock.withLock {
+                                    while (state.resumeEpoch == beforeEpoch && !state.cancelled) {
+                                        state.resumed.await()
+                                    }
+                                }
                             }
                         }
                         active.remove(requestId)
@@ -127,7 +127,7 @@ class OkHttpTransport(
         val state = active.remove(requestId) ?: return
         state.lock.withLock {
             state.cancelled = true
-            state.paused = false
+            state.resumeEpoch += 1L
             state.resumed.signalAll()
         }
         state.call.cancel()
@@ -136,7 +136,7 @@ class OkHttpTransport(
     override fun resumeRequest(requestId: ULong) {
         val state = active[requestId] ?: return
         state.lock.withLock {
-            state.paused = false
+            state.resumeEpoch += 1L
             state.resumed.signalAll()
         }
     }

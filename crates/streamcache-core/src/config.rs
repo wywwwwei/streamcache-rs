@@ -12,13 +12,10 @@ pub const UNIT_META_SCHEMA_VERSION: u32 = 1;
 pub const STORED_RESPONSE_HEADERS: &[&str] = &["accept-ranges", "content-type", "server"];
 
 /// Whitelisted client request headers forwarded upstream.
-pub const FORWARDED_REQUEST_HEADERS: &[&str] = &[
-    "user-agent",
-    "accept",
-    "accept-encoding",
-    "accept-language",
-    "if-range",
-];
+/// Note: `accept-encoding` is intentionally excluded (we request `identity`
+/// so byte-range caching always operates on uncompressed representations).
+pub const FORWARDED_REQUEST_HEADERS: &[&str] =
+    &["user-agent", "accept", "accept-language", "if-range"];
 
 /// On-disk metadata for a cached URL unit.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,6 +40,8 @@ pub struct UnitMeta {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SegmentItem {
     pub offset: u64,
+    #[serde(default)]
+    pub file_offset: u64,
     pub file: String,
     pub len: u64,
     pub expected_len: u64,
@@ -116,6 +115,7 @@ impl ContentTypeRule {
 pub struct HlsConfig {
     pub cache_vod_playlists: bool,
     pub cache_live_playlists: bool,
+    pub live_playlist_ttl_ms: u64,
     pub preload_concurrency: u8,
     pub preload_all_renditions: bool,
     pub continue_on_error: bool,
@@ -127,6 +127,7 @@ impl Default for HlsConfig {
         Self {
             cache_vod_playlists: true,
             cache_live_playlists: false,
+            live_playlist_ttl_ms: 2_000,
             preload_concurrency: 2,
             preload_all_renditions: false,
             continue_on_error: false,
@@ -154,12 +155,16 @@ impl UrlMapper for IdentityUrlMapper {
 #[derive(Clone)]
 pub struct Config {
     pub bind_host: BindHost,
+    pub advertise_host: Option<String>,
     pub port: u16,
     pub cache_dir: PathBuf,
     pub max_cache_bytes: u64,
     pub acceptable_content_types: Vec<ContentTypeRule>,
+    pub allow_missing_content_type: bool,
     pub passthrough_unaccepted: bool,
     pub download_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub follow_redirects: bool,
     pub metadata_flush_debounce_ms: u64,
     pub max_prefetch_network_sources: u8,
     pub stream_buffer_high_water: usize,
@@ -174,12 +179,29 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("bind_host", &self.bind_host)
+            .field("advertise_host", &self.advertise_host)
             .field("port", &self.port)
             .field("cache_dir", &self.cache_dir)
             .field("max_cache_bytes", &self.max_cache_bytes)
+            .field(
+                "allow_missing_content_type",
+                &self.allow_missing_content_type,
+            )
             .field("passthrough_unaccepted", &self.passthrough_unaccepted)
             .field("download_timeout_ms", &self.download_timeout_ms)
+            .field("idle_timeout_ms", &self.idle_timeout_ms)
+            .field("follow_redirects", &self.follow_redirects)
+            .field(
+                "metadata_flush_debounce_ms",
+                &self.metadata_flush_debounce_ms,
+            )
+            .field(
+                "max_prefetch_network_sources",
+                &self.max_prefetch_network_sources,
+            )
+            .field("stream_buffer_high_water", &self.stream_buffer_high_water)
             .field("hls", &self.hls)
+            .field("fsync_metadata", &self.fsync_metadata)
             .finish()
     }
 }
@@ -202,12 +224,16 @@ impl Config {
     pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
         Self {
             bind_host: BindHost::Localhost,
+            advertise_host: None,
             port: 0,
             cache_dir: cache_dir.into(),
             max_cache_bytes: 500 * 1024 * 1024,
             acceptable_content_types: Self::default_acceptable_content_types(),
+            allow_missing_content_type: false,
             passthrough_unaccepted: false,
             download_timeout_ms: 30_000,
+            idle_timeout_ms: 30_000,
+            follow_redirects: true,
             metadata_flush_debounce_ms: 3_000,
             max_prefetch_network_sources: 1,
             stream_buffer_high_water: 2 * 1024 * 1024,
@@ -222,7 +248,7 @@ impl Config {
     /// Check whether a `Content-Type` header is allowed to be cached.
     pub fn is_content_type_acceptable(&self, content_type: Option<&str>) -> bool {
         let Some(ct) = content_type else {
-            return true;
+            return self.allow_missing_content_type;
         };
         if self.acceptable_content_types.is_empty() {
             return true;
@@ -230,32 +256,39 @@ impl Config {
         self.acceptable_content_types.iter().any(|r| r.matches(ct))
     }
 
-    /// Compute canonical URL (via optional `UrlMapper`) and lowercase hex SHA-256 key.
+    /// Compute canonical URL (stripping fragment + optional `UrlMapper`) and lowercase hex SHA-256 key.
     pub fn cache_key_for_url(&self, url: &Url) -> (Url, String) {
+        let mut stripped = url.clone();
+        stripped.set_fragment(None);
         let mapped = match &self.url_mapper {
             Some(mapper) => {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    mapper.canonicalize(url)
+                    mapper.canonicalize(&stripped)
                 }));
                 match res {
-                    Ok(u) => u,
+                    Ok(mut u) => {
+                        u.set_fragment(None);
+                        u
+                    }
                     Err(_) => {
                         tracing::warn!("url_mapper panicked; falling back to original URL");
-                        url.clone()
+                        stripped
                     }
                 }
             }
-            None => url.clone(),
+            None => stripped,
         };
         let key = url_key(&mapped);
         (mapped, key)
     }
 }
 
-/// Compute lowercase hex SHA-256 cache key for a URL.
+/// Compute lowercase hex SHA-256 cache key for a URL (ignoring fragment).
 pub fn url_key(url: &Url) -> String {
+    let mut normalized = url.clone();
+    normalized.set_fragment(None);
     let mut hasher = Sha256::new();
-    hasher.update(url.as_str().as_bytes());
+    hasher.update(normalized.as_str().as_bytes());
     hex::encode(hasher.finalize())
 }
 

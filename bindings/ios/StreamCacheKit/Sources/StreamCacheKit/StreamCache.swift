@@ -11,17 +11,27 @@ public final class StreamCache {
     private let lock = NSLock()
     private var core: StreamCacheEngine?
     private var transport: URLSessionTransport?
+    private var observerTokens: [NSObjectProtocol] = []
 
     public init() {}
 
+    deinit {
+        close()
+    }
+
     /// Configure and initialize the underlying Rust engine and `URLSession` transport.
+    /// Safely tears down any previously configured engine, transport, and observers (P1-6).
     public func configure(
         cacheDirectory: URL? = nil,
         maxCacheBytes: UInt64 = 500 * 1024 * 1024,
         bindHost: BindHostFfi = .localhost,
+        advertiseHost: String? = nil,
         port: UInt16 = 0,
+        followRedirects: Bool = true,
         sessionConfiguration: URLSessionConfiguration = .default
     ) throws {
+        close()
+
         let dir = cacheDirectory ?? FileManager.default
             .urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StreamCacheKit", isDirectory: true)
@@ -31,12 +41,17 @@ public final class StreamCache {
         let cfg = StreamCacheConfig(
             cacheDir: dir.path,
             bindHost: bindHost,
+            advertiseHost: advertiseHost,
             port: port,
             maxCacheBytes: maxCacheBytes,
             downloadTimeoutMs: 30_000,
+            idleTimeoutMs: 30_000,
+            followRedirects: followRedirects,
+            allowMissingContentType: false,
             passthroughUnaccepted: false,
             cacheVodPlaylists: true,
             cacheLivePlaylists: false,
+            livePlaylistTtlMs: 2_000,
             hlsPreloadConcurrency: 2,
             sessionToken: nil,
             extraRequestHeaders: [:]
@@ -46,34 +61,55 @@ public final class StreamCache {
         let adapter = URLSessionTransport(cache: instance, configuration: sessionConfiguration)
         instance.setTransport(transport: adapter)
 
-        lock.lock()
-        self.core = instance
-        self.transport = adapter
-        lock.unlock()
-
+        var tokens: [NSObjectProtocol] = []
         #if canImport(UIKit)
-        NotificationCenter.default.addObserver(
+        tokens.append(NotificationCenter.default.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
             try? self?.core?.onBackground()
-        }
-        NotificationCenter.default.addObserver(
+        })
+        tokens.append(NotificationCenter.default.addObserver(
             forName: UIApplication.willEnterForegroundNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
             self?.core?.onForeground()
-        }
-        NotificationCenter.default.addObserver(
+        })
+        tokens.append(NotificationCenter.default.addObserver(
             forName: UIApplication.willTerminateNotification,
             object: nil,
             queue: nil
         ) { [weak self] _ in
             try? self?.core?.flushMetadata()
-        }
+        })
         #endif
+
+        lock.lock()
+        self.core = instance
+        self.transport = adapter
+        self.observerTokens = tokens
+        lock.unlock()
+    }
+
+    /// Explicit teardown: removes notification observers, invalidates `URLSessionTransport`,
+    /// stops the local proxy, and flushes metadata.
+    public func close() {
+        lock.lock()
+        let oldCore = core
+        let oldTransport = transport
+        let oldTokens = observerTokens
+        core = nil
+        transport = nil
+        observerTokens = []
+        lock.unlock()
+
+        for token in oldTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        oldTransport?.invalidate()
+        try? oldCore?.close()
     }
 
     /// Start the local HTTP proxy server (configures defaults automatically if needed).

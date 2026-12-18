@@ -1,0 +1,22 @@
+[package]
+name = "streamcache-downloader"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Single-flight download coordinator, FlowGate backpressure, and unified upstream validation for streamcache-rs"
+
+[dependencies]
+bytes.workspace = true
+parking_lot.workspace = true
+streamcache-cache.workspace = true
+streamcache-core.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

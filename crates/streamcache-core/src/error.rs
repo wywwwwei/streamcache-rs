@@ -53,6 +53,8 @@ pub enum StreamCacheError {
     UpstreamCancelled,
     #[error("upstream does not support range requests")]
     RangeNotSupported,
+    #[error("invalid upstream response: {0}")]
+    InvalidResponse(String),
     #[error("transport error: {0}")]
     Transport(String),
     #[error("content length mismatch: expected {expected}, actual {actual}")]
@@ -85,6 +87,7 @@ impl StreamCacheError {
             Self::UpstreamTimeout => "UPSTREAM_TIMEOUT",
             Self::UpstreamCancelled => "UPSTREAM_CANCELLED",
             Self::RangeNotSupported => "RANGE_NOT_SUPPORTED",
+            Self::InvalidResponse(_) => "INVALID_RESPONSE",
             Self::Transport(_) => "TRANSPORT",
             Self::LengthMismatch { .. } => "LENGTH_MISMATCH",
             Self::CacheFull => "CACHE_FULL",

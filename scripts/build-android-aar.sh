@@ -25,8 +25,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 
 uniffi-bindgen generate \
+  --config "${ROOT_DIR}/crates/streamcache-uniffi/uniffi.toml" \
   --library "${ROOT_DIR}/target/release/libstreamcache_uniffi.${LIB_EXT}" \
   --language kotlin \
   --out-dir "${KT_OUT}"
+
+if command -v gradle >/dev/null 2>&1; then
+  echo "==> Building Android AAR with Gradle..."
+  (cd "${ROOT_DIR}/bindings/android" && gradle :streamcache-kit:assembleRelease)
+fi
 
 echo "==> Done: JNI libraries in ${JNI_DIR} and Kotlin bindings in ${KT_OUT}"

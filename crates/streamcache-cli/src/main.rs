@@ -1,11 +1,14 @@
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use http::{header, Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body::{Body, Frame};
+use http_body_util::{combinators::BoxBody, BodyExt, Empty};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -17,7 +20,9 @@ use streamcache_core::{
 use streamcache_engine::{CacheEngine, DataRequest};
 use streamcache_proxy::ProxyServer;
 use streamcache_transport_http::ReqwestTransport;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc;
 use url::Url;
 
 #[derive(Parser)]
@@ -28,7 +33,7 @@ use url::Url;
 )]
 struct Cli {
     /// Cache directory path
-    #[arg(long, default_value = "/tmp/streamcache-cache", global = true)]
+    #[arg(long, default_value = "/tmp/streamcache", global = true)]
     cache_dir: PathBuf,
 
     /// Maximum cache size in MiB
@@ -47,6 +52,8 @@ enum Commands {
         port: u16,
         #[arg(long, default_value_t = false)]
         lan: bool,
+        #[arg(long)]
+        advertise_host: Option<String>,
         #[arg(long)]
         token: Option<String>,
     },
@@ -76,7 +83,7 @@ enum Commands {
         #[command(subcommand)]
         action: PlaylistAction,
     },
-    /// Run a local benchmark origin server (Range + HLS + optional latency/throttle)
+    /// Run a streaming local benchmark origin server (Range + HLS + latency + bandwidth throttle)
     BenchOrigin {
         #[arg(long)]
         dir: PathBuf,
@@ -84,6 +91,9 @@ enum Commands {
         port: u16,
         #[arg(long, default_value_t = 0)]
         latency_ms: u64,
+        /// Optional bandwidth throttle in KiB/s (0 = unlimited)
+        #[arg(long, default_value_t = 0)]
+        throttle_kbps: u64,
     },
 }
 
@@ -91,6 +101,7 @@ enum Commands {
 enum CacheAction {
     List,
     Inspect { url: String },
+    Assemble { url: String },
     Delete { url: String },
     DeleteAll,
 }
@@ -122,13 +133,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.max_cache_bytes = cli.max_cache_mib * 1024 * 1024;
 
     match cli.command {
-        Commands::Serve { port, lan, token } => {
+        Commands::Serve {
+            port,
+            lan,
+            advertise_host,
+            token,
+        } => {
             config.port = port;
             config.bind_host = if lan {
                 BindHost::Lan
             } else {
                 BindHost::Localhost
             };
+            config.advertise_host = advertise_host;
             config.session_token = token;
 
             let transport = ReqwestTransport::new()?;
@@ -208,6 +225,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         None => println!("Not cached: {url}"),
                     }
                 }
+                CacheAction::Assemble { url } => {
+                    let parsed = Url::parse(&url)?;
+                    let (_, key) = config.cache_key_for_url(&parsed);
+                    match store.assemble_complete_file(&key)? {
+                        Some(path) => println!("Assembled complete file: {}", path.display()),
+                        None => println!("Resource is not complete or not cached: {url}"),
+                    }
+                }
                 CacheAction::Delete { url } => {
                     let parsed = Url::parse(&url)?;
                     let (_, key) = config.cache_key_for_url(&parsed);
@@ -238,31 +263,58 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             dir,
             port,
             latency_ms,
+            throttle_kbps,
         } => {
-            run_bench_origin(dir, port, latency_ms).await?;
+            run_bench_origin(dir, port, latency_ms, throttle_kbps).await?;
         }
     }
 
     Ok(())
 }
 
+type BenchBody = BoxBody<Bytes, std::io::Error>;
+
+struct ChannelBody(mpsc::Receiver<Result<Frame<Bytes>, std::io::Error>>);
+
+impl Body for ChannelBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        self.0.poll_recv(cx)
+    }
+}
+
+fn empty_bench_body() -> BenchBody {
+    Empty::<Bytes>::new()
+        .map_err(|never| match never {})
+        .boxed()
+}
+
 async fn run_bench_origin(
     dir: PathBuf,
     port: u16,
     latency_ms: u64,
+    throttle_kbps: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let canonical_root = std::fs::canonicalize(&dir)?;
     let listener = TcpListener::bind(("0.0.0.0", port)).await?;
     let addr = listener.local_addr()?;
     println!(
-        "Benchmark origin serving {} on http://{}",
-        dir.display(),
-        addr
+        "Benchmark origin serving {} on http://{} (latency={}ms, throttle={} KiB/s)",
+        canonical_root.display(),
+        addr,
+        latency_ms,
+        throttle_kbps
     );
 
     loop {
         let (stream, _) = listener.accept().await?;
         let io = TokioIo::new(stream);
-        let root = dir.clone();
+        let root = canonical_root.clone();
 
         tokio::spawn(async move {
             let svc = service_fn(move |req: Request<Incoming>| {
@@ -272,56 +324,113 @@ async fn run_bench_origin(
                         tokio::time::sleep(Duration::from_millis(latency_ms)).await;
                     }
                     let rel = req.uri().path().trim_start_matches('/');
-                    if rel.contains("..") || rel.is_empty() {
+                    if rel.is_empty() {
                         return Ok::<_, std::convert::Infallible>(
                             Response::builder()
                                 .status(StatusCode::NOT_FOUND)
-                                .body(Full::new(Bytes::new()))
+                                .body(empty_bench_body())
                                 .unwrap(),
                         );
                     }
-                    let file_path = root.join(rel);
-                    let Ok(data) = tokio::fs::read(&file_path).await else {
+                    // Canonical path + prefix check prevents traversal & symlink escape (P2-9)
+                    let candidate = root.join(rel);
+                    let Ok(resolved) = tokio::fs::canonicalize(&candidate).await else {
                         return Ok(Response::builder()
                             .status(StatusCode::NOT_FOUND)
-                            .body(Full::new(Bytes::new()))
+                            .body(empty_bench_body())
                             .unwrap());
                     };
+                    if !resolved.starts_with(&root) || !resolved.is_file() {
+                        return Ok(Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .body(empty_bench_body())
+                            .unwrap());
+                    }
 
+                    let Ok(md) = tokio::fs::metadata(&resolved).await else {
+                        return Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(empty_bench_body())
+                            .unwrap());
+                    };
+                    let total = md.len();
                     let ct = guess_content_type(rel);
-                    let total = data.len() as u64;
 
-                    if let Some(rv) = req.headers().get(header::RANGE) {
-                        if let Ok(rs) = rv.to_str() {
-                            if let Ok(spec) = RangeSpec::parse(rs) {
-                                if let Ok(r) = spec.resolve(total) {
-                                    let slice = Bytes::copy_from_slice(
-                                        &data[r.start as usize..=r.end as usize],
-                                    );
-                                    return Ok(Response::builder()
-                                        .status(StatusCode::PARTIAL_CONTENT)
-                                        .header(header::CONTENT_TYPE, ct)
-                                        .header(header::ACCEPT_RANGES, "bytes")
-                                        .header(
-                                            header::CONTENT_RANGE,
-                                            format!("bytes {}-{}/{}", r.start, r.end, total),
-                                        )
-                                        .header(header::CONTENT_LENGTH, slice.len().to_string())
-                                        .body(Full::new(slice))
-                                        .unwrap());
+                    let (status, start, len, content_range) =
+                        if let Some(rv) = req.headers().get(header::RANGE) {
+                            let parsed_range = rv
+                                .to_str()
+                                .ok()
+                                .and_then(|s| RangeSpec::parse(s).ok())
+                                .and_then(|spec| spec.resolve(total).ok());
+                            let Some(r) = parsed_range else {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                                    .header(header::CONTENT_RANGE, format!("bytes */{total}"))
+                                    .body(empty_bench_body())
+                                    .unwrap());
+                            };
+                            (
+                                StatusCode::PARTIAL_CONTENT,
+                                r.start,
+                                r.len(),
+                                Some(format!("bytes {}-{}/{}", r.start, r.end, total)),
+                            )
+                        } else {
+                            (StatusCode::OK, 0, total, None)
+                        };
+
+                    // Stream file in 64 KiB chunks with optional throttle (P2-9)
+                    let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(4);
+                    tokio::spawn(async move {
+                        let Ok(mut file) = tokio::fs::File::open(&resolved).await else {
+                            return;
+                        };
+                        if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+                            return;
+                        }
+                        let mut remaining = len;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        while remaining > 0 {
+                            let want = (remaining as usize).min(buf.len());
+                            match file.read(&mut buf[..want]).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    remaining -= n as u64;
+                                    if throttle_kbps > 0 {
+                                        let bytes_per_sec = throttle_kbps * 1024;
+                                        let delay_us = (n as u64).saturating_mul(1_000_000)
+                                            / bytes_per_sec.max(1);
+                                        if delay_us > 0 {
+                                            tokio::time::sleep(Duration::from_micros(delay_us))
+                                                .await;
+                                        }
+                                    }
+                                    if tx
+                                        .send(Ok(Frame::data(Bytes::copy_from_slice(&buf[..n]))))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(e) => {
+                                    let _ = tx.send(Err(e)).await;
+                                    break;
                                 }
                             }
                         }
-                    }
+                    });
 
-                    let body = Bytes::from(data);
-                    Ok(Response::builder()
-                        .status(StatusCode::OK)
+                    let mut b = Response::builder()
+                        .status(status)
                         .header(header::CONTENT_TYPE, ct)
                         .header(header::ACCEPT_RANGES, "bytes")
-                        .header(header::CONTENT_LENGTH, body.len().to_string())
-                        .body(Full::new(body))
-                        .unwrap())
+                        .header(header::CONTENT_LENGTH, len.to_string());
+                    if let Some(cr) = content_range {
+                        b = b.header(header::CONTENT_RANGE, cr);
+                    }
+                    Ok(b.body(ChannelBody(rx).boxed()).unwrap())
                 }
             });
             let _ = http1::Builder::new().serve_connection(io, svc).await;

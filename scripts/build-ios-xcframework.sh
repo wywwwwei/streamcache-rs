@@ -24,6 +24,7 @@ lipo -create \
 echo "==> Generating Swift UniFFI bindings..."
 cargo build --release -p streamcache-uniffi
 uniffi-bindgen generate \
+  --config "${ROOT_DIR}/crates/streamcache-uniffi/uniffi.toml" \
   --library "${ROOT_DIR}/target/release/libstreamcache_uniffi.dylib" \
   --language swift \
   --out-dir "${GEN_DIR}"

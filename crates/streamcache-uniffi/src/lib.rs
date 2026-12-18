@@ -46,6 +46,13 @@ where
     }
 }
 
+fn guard_ffi_infallible<T, F>(default: T, f: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(default)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
 pub enum FlowControlFfi {
     Continue,
@@ -80,12 +87,17 @@ impl From<BindHostFfi> for BindHost {
 pub struct StreamCacheConfig {
     pub cache_dir: String,
     pub bind_host: BindHostFfi,
+    pub advertise_host: Option<String>,
     pub port: u16,
     pub max_cache_bytes: u64,
     pub download_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub follow_redirects: bool,
+    pub allow_missing_content_type: bool,
     pub passthrough_unaccepted: bool,
     pub cache_vod_playlists: bool,
     pub cache_live_playlists: bool,
+    pub live_playlist_ttl_ms: u64,
     pub hls_preload_concurrency: u8,
     pub session_token: Option<String>,
     pub extra_request_headers: HashMap<String, String>,
@@ -153,6 +165,8 @@ pub struct UpstreamRequestFfi {
     pub range_end: Option<u64>,
     pub range_suffix: Option<u64>,
     pub timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub follow_redirects: bool,
 }
 
 /// Callback interface implemented by Swift (`URLSession`) or Kotlin (`OkHttp`).
@@ -163,12 +177,12 @@ pub trait TransportCallback: Send + Sync {
     fn resume_request(&self, request_id: u64);
 }
 
-/// Bridges `streamcache_core::Transport` calls to a foreign `TransportCallback` and
-/// routes incoming response/chunk/complete events back by `request_id`.
+/// Bridges `streamcache_core::Transport` calls to a foreign `TransportCallback`
+/// with idempotent cancellation & cleanup of `active` entries (P1-6).
 pub struct FfiTransportBridge {
     callback: Arc<dyn TransportCallback>,
     next_id: AtomicU64,
-    active: Mutex<HashMap<u64, Arc<dyn TransportEvents>>>,
+    active: Arc<Mutex<HashMap<u64, Arc<dyn TransportEvents>>>>,
 }
 
 impl FfiTransportBridge {
@@ -176,8 +190,21 @@ impl FfiTransportBridge {
         Arc::new(Self {
             callback,
             next_id: AtomicU64::new(1),
-            active: Mutex::new(HashMap::new()),
+            active: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.active.lock().len()
+    }
+
+    /// Cancel and drain all active requests (called on `set_transport` replacement or `close`).
+    pub fn cancel_all(&self) {
+        let drained: Vec<(u64, Arc<dyn TransportEvents>)> = self.active.lock().drain().collect();
+        for (id, events) in drained {
+            self.callback.cancel_request(id);
+            events.on_complete(Err(TransportError::Cancelled));
+        }
     }
 
     pub fn on_response(
@@ -192,10 +219,11 @@ impl FfiTransportBridge {
             return;
         };
         let Ok(parsed_url) = Url::parse(&final_url) else {
-            events.on_complete(Err(TransportError::InvalidResponse(format!(
-                "invalid final_url: {final_url}"
-            ))));
-            self.active.lock().remove(&request_id);
+            if let Some(ev) = self.active.lock().remove(&request_id) {
+                ev.on_complete(Err(TransportError::InvalidResponse(format!(
+                    "invalid final_url: {final_url}"
+                ))));
+            }
             return;
         };
 
@@ -221,8 +249,9 @@ impl FfiTransportBridge {
 
     pub fn on_chunk(&self, request_id: u64, data: Vec<u8>) -> FlowControl {
         let events = self.active.lock().get(&request_id).cloned();
+        // Unknown / already-cancelled request_id returns Continue so stale callbacks never stall (P1-6)
         let Some(events) = events else {
-            return FlowControl::Pause;
+            return FlowControl::Continue;
         };
         events.on_chunk(Bytes::from(data))
     }
@@ -245,15 +274,23 @@ impl FfiTransportBridge {
 struct FfiTransportTask {
     request_id: u64,
     callback: Arc<dyn TransportCallback>,
+    active: Arc<Mutex<HashMap<u64, Arc<dyn TransportEvents>>>>,
 }
 
 impl TransportTask for FfiTransportTask {
     fn cancel(&self) {
+        // Idempotently remove from active and guarantee terminal Cancelled event (P1-6)
+        let removed = self.active.lock().remove(&self.request_id);
         self.callback.cancel_request(self.request_id);
+        if let Some(events) = removed {
+            events.on_complete(Err(TransportError::Cancelled));
+        }
     }
 
     fn resume(&self) {
-        self.callback.resume_request(self.request_id);
+        if self.active.lock().contains_key(&self.request_id) {
+            self.callback.resume_request(self.request_id);
+        }
     }
 }
 
@@ -284,12 +321,15 @@ impl Transport for FfiTransportBridge {
             range_end,
             range_suffix,
             timeout_ms: request.timeout_ms,
+            idle_timeout_ms: request.idle_timeout_ms,
+            follow_redirects: request.follow_redirects,
         };
 
         self.callback.start_request(request_id, ffi_req);
         Ok(Box::new(FfiTransportTask {
             request_id,
             callback: Arc::clone(&self.callback),
+            active: Arc::clone(&self.active),
         }))
     }
 }
@@ -304,19 +344,32 @@ pub struct LoaderHandleFfi {
 #[uniffi::export]
 impl LoaderHandleFfi {
     pub fn progress(&self) -> f64 {
-        self.inner.progress()
+        guard_ffi_infallible(0.0, || self.inner.progress())
     }
 
     pub fn cancel(&self) {
-        self.inner.cancel();
+        guard_ffi_infallible((), || self.inner.cancel());
     }
 
     pub fn is_finished(&self) -> bool {
-        self.inner.is_finished()
+        guard_ffi_infallible(true, || self.inner.is_finished())
     }
 
+    /// Blocking wait for preload completion. Do NOT call on the UI/main thread
+    /// or inside a Tokio worker thread; prefer polling `is_finished()` / `progress()`
+    /// from a background queue.
     pub fn wait(&self) -> Result<(), StreamCacheFfiError> {
-        guard_ffi(|| self.rt.block_on(self.inner.wait()).map_err(Into::into))
+        guard_ffi(|| {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                return Err(StreamCacheFfiError::Error {
+                    code: "INVALID_THREAD".into(),
+                    message:
+                        "LoaderHandleFfi::wait() cannot be called from an async runtime thread"
+                            .into(),
+                });
+            }
+            self.rt.block_on(self.inner.wait()).map_err(Into::into)
+        })
     }
 }
 
@@ -344,12 +397,17 @@ impl StreamCacheEngine {
 
             let mut core_cfg = Config::new(config.cache_dir);
             core_cfg.bind_host = config.bind_host.into();
+            core_cfg.advertise_host = config.advertise_host;
             core_cfg.port = config.port;
             core_cfg.max_cache_bytes = config.max_cache_bytes;
             core_cfg.download_timeout_ms = config.download_timeout_ms;
+            core_cfg.idle_timeout_ms = config.idle_timeout_ms.max(1_000);
+            core_cfg.follow_redirects = config.follow_redirects;
+            core_cfg.allow_missing_content_type = config.allow_missing_content_type;
             core_cfg.passthrough_unaccepted = config.passthrough_unaccepted;
             core_cfg.hls.cache_vod_playlists = config.cache_vod_playlists;
             core_cfg.hls.cache_live_playlists = config.cache_live_playlists;
+            core_cfg.hls.live_playlist_ttl_ms = config.live_playlist_ttl_ms;
             core_cfg.hls.preload_concurrency = config.hls_preload_concurrency;
             core_cfg.session_token = config.session_token;
             core_cfg.extra_request_headers = config.extra_request_headers.into_iter().collect();
@@ -365,18 +423,23 @@ impl StreamCacheEngine {
     }
 
     pub fn set_transport(&self, transport: Option<Box<dyn TransportCallback>>) {
-        let mut guard = self.bridge.lock();
-        match transport {
-            Some(cb) => {
-                let b = FfiTransportBridge::new(Arc::from(cb));
-                self.engine.set_transport(Some(b.clone()));
-                *guard = Some(b);
+        guard_ffi_infallible((), || {
+            let mut guard = self.bridge.lock();
+            // Cancel and clean up any active requests on previous bridge (P1-6)
+            if let Some(old) = guard.take() {
+                old.cancel_all();
             }
-            None => {
-                self.engine.set_transport(None);
-                *guard = None;
+            match transport {
+                Some(cb) => {
+                    let b = FfiTransportBridge::new(Arc::from(cb));
+                    self.engine.set_transport(Some(b.clone()));
+                    *guard = Some(b);
+                }
+                None => {
+                    self.engine.set_transport(None);
+                }
             }
-        }
+        });
     }
 
     pub fn start_proxy(&self) -> Result<ProxyInfoFfi, StreamCacheFfiError> {
@@ -397,17 +460,36 @@ impl StreamCacheEngine {
     }
 
     pub fn stop_proxy(&self) {
-        if let Some(srv) = self.proxy.lock().take() {
-            srv.stop();
-        }
+        guard_ffi_infallible((), || {
+            if let Some(srv) = self.proxy.lock().take() {
+                srv.stop();
+            }
+        });
+    }
+
+    /// Explicit lifecycle teardown: stops proxy, cancels in-flight transport tasks,
+    /// and flushes all dirty metadata to disk.
+    pub fn close(&self) -> Result<(), StreamCacheFfiError> {
+        guard_ffi(|| {
+            if let Some(srv) = self.proxy.lock().take() {
+                srv.stop();
+            }
+            if let Some(old) = self.bridge.lock().take() {
+                old.cancel_all();
+            }
+            self.engine.set_transport(None);
+            self.engine.flush_metadata().map_err(Into::into)
+        })
     }
 
     pub fn is_running(&self) -> bool {
-        self.proxy
-            .lock()
-            .as_ref()
-            .map(|s| s.is_running())
-            .unwrap_or(false)
+        guard_ffi_infallible(false, || {
+            self.proxy
+                .lock()
+                .as_ref()
+                .map(|s| s.is_running())
+                .unwrap_or(false)
+        })
     }
 
     pub fn proxy_url(&self, original_url: String) -> Result<String, StreamCacheFfiError> {
@@ -445,7 +527,8 @@ impl StreamCacheEngine {
                 range,
                 headers: HeaderMap::from_pairs(headers.into_iter().collect()),
             };
-            let handle = self.rt.block_on(async { self.engine.preload(req) });
+            let _enter = self.rt.enter();
+            let handle = self.engine.preload(req);
             Ok(Arc::new(LoaderHandleFfi {
                 inner: handle,
                 rt: Arc::clone(&self.rt),
@@ -462,9 +545,8 @@ impl StreamCacheEngine {
             let parsed =
                 Url::parse(&url).map_err(|e| StreamCacheError::MalformedUrl(e.to_string()))?;
             let hmap = HeaderMap::from_pairs(headers.into_iter().collect());
-            let handle = self
-                .rt
-                .block_on(async { self.engine.preload_hls(parsed, hmap) });
+            let _enter = self.rt.enter();
+            let handle = self.engine.preload_hls(parsed, hmap);
             Ok(Arc::new(LoaderHandleFfi {
                 inner: handle,
                 rt: Arc::clone(&self.rt),
@@ -481,16 +563,18 @@ impl StreamCacheEngine {
     }
 
     pub fn all_cache_items(&self) -> Vec<CacheItemFfi> {
-        self.engine
-            .store()
-            .all_items()
-            .into_iter()
-            .map(Into::into)
-            .collect()
+        guard_ffi_infallible(Vec::new(), || {
+            self.engine
+                .store()
+                .all_items()
+                .into_iter()
+                .map(Into::into)
+                .collect()
+        })
     }
 
     pub fn total_cache_bytes(&self) -> u64 {
-        self.engine.store().total_cache_bytes()
+        guard_ffi_infallible(0, || self.engine.store().total_cache_bytes())
     }
 
     pub fn set_max_cache_bytes(&self, bytes: u64) -> Result<(), StreamCacheFfiError> {
@@ -519,7 +603,7 @@ impl StreamCacheEngine {
     }
 
     pub fn on_foreground(&self) {
-        self.engine.on_foreground();
+        guard_ffi_infallible((), || self.engine.on_foreground());
     }
 
     pub fn on_background(&self) -> Result<(), StreamCacheFfiError> {
@@ -533,31 +617,38 @@ impl StreamCacheEngine {
         final_url: String,
         headers: HashMap<String, String>,
     ) {
-        let bridge = self.bridge.lock().clone();
-        if let Some(b) = bridge {
-            b.on_response(request_id, status, final_url, headers);
-        }
+        guard_ffi_infallible((), || {
+            let bridge = self.bridge.lock().clone();
+            if let Some(b) = bridge {
+                b.on_response(request_id, status, final_url, headers);
+            }
+        });
     }
 
     pub fn transport_on_chunk(&self, request_id: u64, data: Vec<u8>) -> FlowControlFfi {
-        let bridge = self.bridge.lock().clone();
-        match bridge {
-            Some(b) => b.on_chunk(request_id, data).into(),
-            None => FlowControlFfi::Pause,
-        }
+        guard_ffi_infallible(FlowControlFfi::Continue, || {
+            let bridge = self.bridge.lock().clone();
+            match bridge {
+                Some(b) => b.on_chunk(request_id, data).into(),
+                None => FlowControlFfi::Continue,
+            }
+        })
     }
 
     pub fn transport_on_complete(&self, request_id: u64, error: Option<String>) {
-        let bridge = self.bridge.lock().clone();
-        if let Some(b) = bridge {
-            b.on_complete(request_id, error);
-        }
+        guard_ffi_infallible((), || {
+            let bridge = self.bridge.lock().clone();
+            if let Some(b) = bridge {
+                b.on_complete(request_id, error);
+            }
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     use tempfile::TempDir;
 
     struct NoopTransport;
@@ -567,18 +658,36 @@ mod tests {
         fn resume_request(&self, _request_id: u64) {}
     }
 
+    struct RecordingEvents {
+        completed: AtomicBool,
+    }
+    impl TransportEvents for RecordingEvents {
+        fn on_response(&self, _meta: UpstreamResponseMeta) {}
+        fn on_chunk(&self, _chunk: Bytes) -> FlowControl {
+            FlowControl::Continue
+        }
+        fn on_complete(&self, _result: Result<(), TransportError>) {
+            self.completed.store(true, Ordering::SeqCst);
+        }
+    }
+
     #[test]
-    fn ffi_lifecycle_and_out_of_order_events_do_not_panic() {
+    fn ffi_lifecycle_cancel_cleans_active_and_unknown_chunk_returns_continue() {
         let dir = TempDir::new().unwrap();
         let cache = StreamCacheEngine::new(StreamCacheConfig {
             cache_dir: dir.path().to_string_lossy().into_owned(),
             bind_host: BindHostFfi::Localhost,
+            advertise_host: None,
             port: 0,
             max_cache_bytes: 10 * 1024 * 1024,
             download_timeout_ms: 5_000,
+            idle_timeout_ms: 5_000,
+            follow_redirects: true,
+            allow_missing_content_type: false,
             passthrough_unaccepted: false,
             cache_vod_playlists: true,
             cache_live_playlists: false,
+            live_playlist_ttl_ms: 2_000,
             hls_preload_concurrency: 2,
             session_token: None,
             extra_request_headers: HashMap::new(),
@@ -587,13 +696,36 @@ mod tests {
 
         cache.set_transport(Some(Box::new(NoopTransport)));
 
-        // Out-of-order / unknown request_id events must not panic
+        // Out-of-order / unknown request_id events must not panic and on_chunk returns Continue
         cache.transport_on_response(999, 200, "https://example.com/a.mp4".into(), HashMap::new());
         assert_eq!(
             cache.transport_on_chunk(999, vec![1, 2, 3]),
-            FlowControlFfi::Pause
+            FlowControlFfi::Continue
         );
         cache.transport_on_complete(999, Some("cancelled".into()));
+
+        // Bridge task cancel cleans active table immediately even without external on_complete
+        let bridge = FfiTransportBridge::new(Arc::new(NoopTransport));
+        let ev = Arc::new(RecordingEvents {
+            completed: AtomicBool::new(false),
+        });
+        let task = bridge
+            .start(
+                UpstreamRequest {
+                    url: Url::parse("https://example.com/a.mp4").unwrap(),
+                    headers: HeaderMap::new(),
+                    range: None,
+                    timeout_ms: 5_000,
+                    idle_timeout_ms: 5_000,
+                    follow_redirects: true,
+                },
+                ev.clone(),
+            )
+            .unwrap();
+        assert_eq!(bridge.active_count(), 1);
+        task.cancel();
+        assert_eq!(bridge.active_count(), 0);
+        assert!(ev.completed.load(Ordering::SeqCst));
 
         let info = cache.start_proxy().unwrap();
         assert!(cache.is_running());
@@ -605,7 +737,7 @@ mod tests {
         assert!(proxied.contains("/v1/"));
         assert!(proxied.ends_with("/video.mp4"));
 
-        cache.stop_proxy();
+        cache.close().unwrap();
         assert!(!cache.is_running());
     }
 }

@@ -21,7 +21,9 @@ struct UnitEntry {
     meta: UnitMeta,
     range_set: RangeSet,
     working_count: usize,
-    dirty: bool,
+    generation: u64,
+    flushed_generation: u64,
+    dirty_since_ms: Option<u64>,
 }
 
 impl UnitEntry {
@@ -31,12 +33,30 @@ impl UnitEntry {
             meta,
             range_set,
             working_count: 0,
-            dirty: false,
+            generation: 0,
+            flushed_generation: 0,
+            dirty_since_ms: None,
         }
     }
 
+    fn mark_dirty(&mut self, now: u64) {
+        self.generation = self.generation.saturating_add(1);
+        if self.dirty_since_ms.is_none() {
+            self.dirty_since_ms = Some(now);
+        }
+        self.meta.updated_at_ms = now;
+    }
+
+    fn is_dirty(&self) -> bool {
+        self.generation > self.flushed_generation
+    }
+
     fn cached_bytes(&self) -> u64 {
-        self.meta.items.iter().map(|i| i.len).sum()
+        self.meta
+            .items
+            .iter()
+            .map(|i| i.len)
+            .fold(0u64, u64::saturating_add)
     }
 
     fn last_item_created_at_ms(&self) -> u64 {
@@ -81,20 +101,24 @@ impl UnitEntry {
     }
 
     fn complete_file_path(&self, units_dir: &Path) -> Option<PathBuf> {
+        let total = self.meta.total_length?;
         let unit_dir = units_dir.join(&self.meta.key);
         if let Some(ref cf) = self.meta.complete_file {
             let p = unit_dir.join(cf);
-            if p.exists() {
-                return Some(p);
+            if let Ok(md) = fs::metadata(&p) {
+                if md.len() == total {
+                    return Some(p);
+                }
             }
         }
-        let total = self.meta.total_length?;
         if self.meta.items.len() == 1 {
             let item = &self.meta.items[0];
-            if item.offset == 0 && item.len == total {
+            if item.offset == 0 && item.file_offset == 0 && item.len == total {
                 let p = unit_dir.join(&item.file);
-                if p.exists() {
-                    return Some(p);
+                if let Ok(md) = fs::metadata(&p) {
+                    if md.len() >= total {
+                        return Some(p);
+                    }
                 }
             }
         }
@@ -102,19 +126,21 @@ impl UnitEntry {
     }
 }
 
-/// Snapshot of a unit's metadata and cached intervals for planning.
+/// Snapshot of a unit's metadata and cached intervals for planning & HLS.
 #[derive(Debug, Clone)]
 pub struct UnitSnapshot {
     pub key: String,
     pub original_url: String,
+    pub final_url: Option<Url>,
     pub total_length: Option<u64>,
     pub headers: HeaderMap,
     pub range_set: RangeSet,
     pub complete_file: Option<PathBuf>,
+    pub updated_at_ms: u64,
 }
 
 /// RAII guard keeping `working_count > 0` for a unit so it cannot be evicted
-/// or deleted while actively read or written.
+/// or deleted while actively read, written, or assembled.
 pub struct WorkingGuard {
     store: Arc<CacheStore>,
     key: String,
@@ -129,19 +155,23 @@ impl Drop for WorkingGuard {
     }
 }
 
-/// Thread-safe sparse segment disk cache with atomic metadata persistence,
-/// crash recovery, LRU eviction, and optional complete-file assembly.
+/// Thread-safe sparse segment disk cache with unique-temp-file write leases,
+/// disjoint interval splitting, generation-based debounced metadata flushing,
+/// crash recovery, LRU eviction, and validated complete-file assembly.
 pub struct CacheStore {
     cache_dir: PathBuf,
     units_dir: PathBuf,
     max_cache_bytes: AtomicU64,
+    metadata_flush_debounce_ms: u64,
     fsync_metadata: bool,
+    next_lease_id: AtomicU64,
+    flush_count: AtomicU64,
     units: RwLock<BTreeMap<String, UnitEntry>>,
 }
 
 impl CacheStore {
     /// Open or initialize a cache store at `config.cache_dir`, running crash
-    /// recovery on any existing metadata and segment files.
+    /// recovery on any existing metadata, segment files, and orphan directories.
     pub fn open(config: &Config) -> Result<Arc<Self>, StreamCacheError> {
         let cache_dir = config.cache_dir.clone();
         let units_dir = cache_dir.join("units");
@@ -158,6 +188,7 @@ impl CacheStore {
         }
 
         let mut loaded: BTreeMap<String, UnitEntry> = BTreeMap::new();
+        let mut known_keys: HashSet<String> = HashSet::new();
 
         // 2. Scan units/ for *.json and clean stray *.tmp
         if let Ok(entries) = fs::read_dir(&units_dir) {
@@ -179,11 +210,13 @@ impl CacheStore {
                 let key = name.trim_end_matches(".json").to_string();
                 match Self::recover_unit(&units_dir, &key, &path) {
                     Ok(mut entry) => {
-                        if entry.dirty {
+                        if entry.is_dirty() {
                             let _ =
                                 write_meta_atomic(&units_dir, &entry.meta, config.fsync_metadata);
-                            entry.dirty = false;
+                            entry.flushed_generation = entry.generation;
+                            entry.dirty_since_ms = None;
                         }
+                        known_keys.insert(key.clone());
                         loaded.insert(key, entry);
                     }
                     Err(e) => {
@@ -194,11 +227,34 @@ impl CacheStore {
             }
         }
 
+        // 3. Clean orphan unit directories with no corresponding .json (P2-5)
+        if let Ok(entries) = fs::read_dir(&units_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if name == ".corrupt" {
+                    continue;
+                }
+                if !known_keys.contains(name) {
+                    tracing::warn!(dir = %name, "removing orphan unit directory without metadata");
+                    let _ = fs::remove_dir_all(&path);
+                }
+            }
+        }
+
         Ok(Arc::new(Self {
             cache_dir,
             units_dir,
             max_cache_bytes: AtomicU64::new(config.max_cache_bytes),
+            metadata_flush_debounce_ms: config.metadata_flush_debounce_ms,
             fsync_metadata: config.fsync_metadata,
+            next_lease_id: AtomicU64::new(1),
+            flush_count: AtomicU64::new(0),
             units: RwLock::new(loaded),
         }))
     }
@@ -224,23 +280,35 @@ impl CacheStore {
         }
 
         let unit_dir = units_dir.join(key);
-        let mut dirty = false;
+        let mut modified = false;
 
-        // Clean any leftover complete.tmp inside unit_dir
-        let complete_tmp = unit_dir.join("complete.tmp");
-        if complete_tmp.exists() {
-            let _ = fs::remove_file(&complete_tmp);
-        }
-
-        // Validate complete_file if present
-        if let Some(ref cf) = meta.complete_file {
-            if !unit_dir.join(cf).exists() {
-                meta.complete_file = None;
-                dirty = true;
+        // Clean leftover .tmp files inside unit_dir
+        if let Ok(entries) = fs::read_dir(&unit_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                    if fname.ends_with(".tmp") {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
             }
         }
 
-        // Validate every item against actual file on disk
+        // Validate complete_file existence AND size == total_length (P2-4)
+        if let Some(ref cf) = meta.complete_file {
+            let cf_path = unit_dir.join(cf);
+            let valid_complete = match (fs::metadata(&cf_path), meta.total_length) {
+                (Ok(md), Some(total)) => md.len() == total,
+                _ => false,
+            };
+            if !valid_complete {
+                let _ = fs::remove_file(&cf_path);
+                meta.complete_file = None;
+                modified = true;
+            }
+        }
+
+        // Validate every item with checked arithmetic (P2-5)
         let mut valid_items = Vec::with_capacity(meta.items.len());
         let mut referenced_files: HashSet<String> = HashSet::new();
         if let Some(ref cf) = meta.complete_file {
@@ -248,44 +316,75 @@ impl CacheStore {
         }
 
         for mut item in meta.items.drain(..) {
+            // Reject overflowing offset+len or file_offset+len
+            if item.len == 0
+                || item.offset.checked_add(item.len).is_none()
+                || item.file_offset.checked_add(item.len).is_none()
+            {
+                modified = true;
+                continue;
+            }
+            if let Some(total) = meta.total_length {
+                if item.offset >= total {
+                    modified = true;
+                    continue;
+                }
+                let max_len = total - item.offset;
+                if item.len > max_len {
+                    item.len = max_len;
+                    item.complete = false;
+                    modified = true;
+                }
+            }
+
             let seg_path = unit_dir.join(&item.file);
             let Ok(md) = fs::metadata(&seg_path) else {
-                dirty = true;
+                modified = true;
                 continue;
             };
             let actual_len = md.len();
-            let clamped = actual_len.min(item.len);
+            if item.file_offset >= actual_len {
+                modified = true;
+                continue;
+            }
+            let avail = actual_len - item.file_offset;
+            let clamped = avail.min(item.len);
             if clamped != item.len {
                 item.len = clamped;
                 item.complete = false;
-                dirty = true;
+                modified = true;
             }
             if item.len == 0 {
-                let _ = fs::remove_file(&seg_path);
-                dirty = true;
+                modified = true;
                 continue;
             }
             if item.len < item.expected_len && item.complete {
                 item.complete = false;
-                dirty = true;
+                modified = true;
             }
             referenced_files.insert(item.file.clone());
             valid_items.push(item);
         }
 
-        // Resolve overlapping intervals (keep newest created_at_ms)
-        let before_count = valid_items.len();
-        meta.items = resolve_overlaps(valid_items, &unit_dir);
-        if meta.items.len() != before_count {
-            dirty = true;
+        // Resolve overlapping intervals (P0-2, P2-3: track ANY trim/split)
+        let (resolved, overlap_modified) = resolve_overlaps(valid_items);
+        if overlap_modified {
+            modified = true;
         }
+        meta.items = resolved;
 
-        // Remove orphan .seg files
+        // Recompute referenced files after overlap resolution and remove orphans
+        let final_refs: HashSet<String> = meta
+            .items
+            .iter()
+            .map(|i| i.file.clone())
+            .chain(meta.complete_file.iter().cloned())
+            .collect();
         if let Ok(seg_entries) = fs::read_dir(&unit_dir) {
             for e in seg_entries.flatten() {
                 let p = e.path();
                 if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
-                    if fname.ends_with(".seg") && !referenced_files.contains(fname) {
+                    if fname.ends_with(".seg") && !final_refs.contains(fname) {
                         let _ = fs::remove_file(&p);
                     }
                 }
@@ -293,7 +392,9 @@ impl CacheStore {
         }
 
         let mut entry = UnitEntry::from_meta(meta);
-        entry.dirty = dirty;
+        if modified {
+            entry.mark_dirty(now_ms());
+        }
         Ok(entry)
     }
 
@@ -309,17 +410,25 @@ impl CacheStore {
         self.max_cache_bytes.load(Ordering::Relaxed)
     }
 
+    /// Number of atomic metadata file writes performed (useful for debounce tests/metrics).
+    pub fn metadata_flush_count(&self) -> u64 {
+        self.flush_count.load(Ordering::Relaxed)
+    }
+
     /// Update cache byte limit and immediately evict non-working units if needed.
+    /// Returns `Err(StreamCacheError::CacheFull)` if active units exceed the new limit (P2-3).
     pub fn set_max_cache_bytes(&self, bytes: u64) -> Result<(), StreamCacheError> {
         self.max_cache_bytes.store(bytes, Ordering::Relaxed);
-        let _ = self.evict_for(0);
-        Ok(())
+        self.evict_for(0)
     }
 
     /// Total bytes across all cached segment items.
     pub fn total_cache_bytes(&self) -> u64 {
         let units = self.units.read();
-        units.values().map(|u| u.cached_bytes()).sum()
+        units
+            .values()
+            .map(|u| u.cached_bytes())
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Acquire a working guard for `key`, creating an empty `UnitMeta` if none exists.
@@ -347,22 +456,28 @@ impl CacheStore {
         }
     }
 
-    /// Read a snapshot of a unit for range planning.
+    /// Read a snapshot of a unit for range planning and HLS resolution.
     pub fn snapshot(&self, key: &str) -> Option<UnitSnapshot> {
         let units = self.units.read();
         let entry = units.get(key)?;
         Some(UnitSnapshot {
             key: entry.meta.key.clone(),
             original_url: entry.meta.original_url.clone(),
+            final_url: entry
+                .meta
+                .final_url
+                .as_deref()
+                .and_then(|s| Url::parse(s).ok()),
             total_length: entry.meta.total_length,
             headers: HeaderMap::from_pairs(entry.meta.headers.clone()),
             range_set: entry.range_set.clone(),
             complete_file: entry.complete_file_path(&self.units_dir),
+            updated_at_ms: entry.meta.updated_at_ms,
         })
     }
 
     /// Record upstream response metadata (`total_length`, `final_url`, whitelisted headers).
-    /// Enforces `total_length` immutability once known.
+    /// Enforces `total_length` immutability once known and marks dirty on ANY change (P1-1, P2-8).
     pub fn update_response_meta(
         &self,
         key: &str,
@@ -374,6 +489,8 @@ impl CacheStore {
         let entry = units
             .get_mut(key)
             .ok_or_else(|| StreamCacheError::Internal(format!("unit {key} not initialized")))?;
+
+        let mut changed = false;
 
         if let (Some(existing), Some(incoming)) = (entry.meta.total_length, total_length) {
             if existing != incoming {
@@ -387,27 +504,38 @@ impl CacheStore {
             if let Some(t) = total_length {
                 let _ = entry.range_set.normalize_total(t);
             }
-            entry.dirty = true;
+            changed = true;
         }
 
         if let Some(fu) = final_url {
-            entry.meta.final_url = Some(fu.to_string());
+            let fu_str = fu.to_string();
+            if entry.meta.final_url.as_deref() != Some(fu_str.as_str()) {
+                entry.meta.final_url = Some(fu_str);
+                changed = true;
+            }
         }
 
-        // Persist whitelisted headers (lowercase keys)
-        let mut stored = Vec::new();
+        // Merge/fill whitelisted response headers (lowercase keys)
         for (k, v) in headers.iter() {
             let lower = k.to_ascii_lowercase();
             if STORED_RESPONSE_HEADERS.contains(&lower.as_str()) {
-                stored.push((lower, v.to_string()));
+                if let Some((_, existing_v)) =
+                    entry.meta.headers.iter_mut().find(|(ek, _)| *ek == lower)
+                {
+                    if existing_v != v {
+                        *existing_v = v.to_string();
+                        changed = true;
+                    }
+                } else {
+                    entry.meta.headers.push((lower, v.to_string()));
+                    changed = true;
+                }
             }
         }
-        if !stored.is_empty() && entry.meta.headers.is_empty() {
-            entry.meta.headers = stored;
-            entry.dirty = true;
-        }
 
-        entry.meta.updated_at_ms = now_ms();
+        if changed {
+            entry.mark_dirty(now_ms());
+        }
         Ok(())
     }
 
@@ -419,13 +547,15 @@ impl CacheStore {
 
         {
             let mut units = self.units.write();
-            let mut total: u64 = units.values().map(|u| u.cached_bytes()).sum();
+            let mut total: u64 = units
+                .values()
+                .map(|u| u.cached_bytes())
+                .fold(0u64, u64::saturating_add);
 
             if total.saturating_add(incoming_len) <= max_bytes {
                 return Ok(());
             }
 
-            // Collect idle candidates sorted by (last_item_created_at_ms ASC, key ASC)
             let mut candidates: Vec<(u64, String)> = units
                 .iter()
                 .filter(|(_, u)| u.working_count == 0)
@@ -444,7 +574,6 @@ impl CacheStore {
             }
 
             if total.saturating_add(incoming_len) > max_bytes {
-                // Still clean up whatever we removed from memory
                 drop(units);
                 for key in to_delete_dirs {
                     let _ = remove_unit_files(&self.units_dir, &key);
@@ -459,13 +588,14 @@ impl CacheStore {
         Ok(())
     }
 
-    /// Create a new `SegmentWriter` for writing a contiguous segment starting at `offset`.
-    pub fn create_segment_writer(
+    /// Begin a unique temporary-file write lease at `offset` (P0-2: never truncates
+    /// an existing committed `.seg` file).
+    pub fn begin_write_lease(
         self: &Arc<Self>,
         key: &str,
         offset: u64,
         expected_len: Option<u64>,
-    ) -> Result<SegmentWriter, StreamCacheError> {
+    ) -> Result<WriteLease, StreamCacheError> {
         if let Some(exp) = expected_len {
             self.evict_for(exp)?;
         }
@@ -473,95 +603,147 @@ impl CacheStore {
         let unit_dir = self.units_dir.join(key);
         fs::create_dir_all(&unit_dir)?;
 
-        let file_name = format!("{offset}.seg");
-        let seg_path = unit_dir.join(&file_name);
+        let lease_id = self.next_lease_id.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!("{offset}.{lease_id}.seg.tmp");
+        let final_name = format!("{offset}.{lease_id}.seg");
+        let tmp_path = unit_dir.join(&tmp_name);
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(true)
-            .open(&seg_path)?;
+            .open(&tmp_path)?;
 
-        Ok(SegmentWriter {
+        Ok(WriteLease {
             store: Arc::clone(self),
             key: key.to_string(),
             offset,
             expected_len,
-            file_name,
+            tmp_name,
+            final_name,
             file: Arc::new(file),
             written: 0,
             finalized: false,
         })
     }
 
-    /// Commit a finished or interrupted segment into unit metadata and flush.
-    fn commit_segment(
+    /// Commit a finished or interrupted write lease atomically, splitting any
+    /// overlapping existing segments so intervals remain strictly disjoint (P0-2).
+    #[allow(clippy::too_many_arguments)]
+    fn commit_lease_internal(
         &self,
         key: &str,
         offset: u64,
-        file_name: String,
+        tmp_name: &str,
+        final_name: String,
         written: u64,
         expected_len: u64,
         complete: bool,
     ) -> Result<(), StreamCacheError> {
         let unit_dir = self.units_dir.join(key);
+        let tmp_path = unit_dir.join(tmp_name);
         if written == 0 {
-            let _ = fs::remove_file(unit_dir.join(&file_name));
+            let _ = fs::remove_file(&tmp_path);
             return Ok(());
         }
 
+        if offset.checked_add(written).is_none() {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(StreamCacheError::CorruptCache(
+                "segment offset+len overflow".into(),
+            ));
+        }
+
+        let final_path = unit_dir.join(&final_name);
+        fs::rename(&tmp_path, &final_path)?;
+
+        let now = now_ms();
         let new_item = SegmentItem {
             offset,
-            file: file_name,
+            file_offset: 0,
+            file: final_name,
             len: written,
             expected_len: expected_len.max(written),
-            created_at_ms: now_ms(),
+            created_at_ms: now,
             complete,
         };
 
-        let meta_to_write = {
+        let files_to_unlink = {
             let mut units = self.units.write();
             let Some(entry) = units.get_mut(key) else {
+                let _ = fs::remove_file(&final_path);
                 return Ok(());
             };
-            // Remove any existing item with identical offset or fully covered by new_item
-            let new_end = new_item.offset + new_item.len - 1;
-            let mut kept = Vec::with_capacity(entry.meta.items.len() + 1);
-            for mut old in entry.meta.items.drain(..) {
-                if old.len == 0 {
-                    continue;
-                }
-                let old_end = old.offset + old.len - 1;
-                if old.offset == new_item.offset {
-                    // Same offset file was overwritten
-                    continue;
-                }
-                if new_item.offset <= old.offset && new_end >= old_end {
-                    // Completely covered by new segment
-                    let _ = fs::remove_file(unit_dir.join(&old.file));
-                    continue;
-                }
-                if old.offset < new_item.offset && old_end >= new_item.offset {
-                    // Trim old segment's tail so intervals stay disjoint
-                    old.len = new_item.offset - old.offset;
-                    old.complete = false;
-                }
-                kept.push(old);
-            }
-            kept.push(new_item);
-            kept.sort_by_key(|i| i.offset);
-            entry.meta.items = kept;
+
+            let old_files: HashSet<String> =
+                entry.meta.items.iter().map(|i| i.file.clone()).collect();
+            entry.meta.items =
+                insert_and_split_overlaps(std::mem::take(&mut entry.meta.items), new_item);
             entry.range_set = rebuild_range_set(&mut entry.meta.items);
-            entry.meta.updated_at_ms = now_ms();
-            entry.dirty = true;
-            entry.meta.clone()
+            entry.mark_dirty(now);
+
+            let kept_files: HashSet<String> =
+                entry.meta.items.iter().map(|i| i.file.clone()).collect();
+            old_files
+                .into_iter()
+                .filter(|f| !kept_files.contains(f))
+                .collect::<Vec<_>>()
         };
 
-        write_meta_atomic(&self.units_dir, &meta_to_write, self.fsync_metadata)?;
-        if let Some(entry) = self.units.write().get_mut(key) {
-            entry.dirty = false;
+        for old_file in files_to_unlink {
+            let _ = fs::remove_file(unit_dir.join(old_file));
+        }
+
+        // Flush only if debounce window has elapsed (or debounce == 0) (P1-4)
+        self.flush_due(now, false)?;
+        Ok(())
+    }
+
+    /// Flush dirty metadata units whose debounce window has elapsed (or all when `force == true`).
+    /// Uses `generation` tracking so concurrent mutations are never lost (P0-2, P1-4).
+    pub fn flush_due(&self, now: u64, force: bool) -> Result<(), StreamCacheError> {
+        let candidates: Vec<(String, u64, UnitMeta)> = {
+            let units = self.units.read();
+            units
+                .values()
+                .filter(|u| {
+                    if !u.is_dirty() {
+                        return false;
+                    }
+                    if force || self.metadata_flush_debounce_ms == 0 {
+                        return true;
+                    }
+                    let since = u.dirty_since_ms.unwrap_or(0);
+                    now.saturating_sub(since) >= self.metadata_flush_debounce_ms
+                })
+                .map(|u| (u.meta.key.clone(), u.generation, u.meta.clone()))
+                .collect()
+        };
+
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        for (key, written_gen, meta) in candidates {
+            write_meta_atomic(&self.units_dir, &meta, self.fsync_metadata)?;
+            self.flush_count.fetch_add(1, Ordering::Relaxed);
+
+            let mut units = self.units.write();
+            if let Some(entry) = units.get_mut(&key) {
+                if written_gen > entry.flushed_generation {
+                    entry.flushed_generation = written_gen;
+                }
+                if entry.flushed_generation >= entry.generation {
+                    entry.dirty_since_ms = None;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Synchronously flush all dirty unit metadata files to disk.
+    pub fn flush_all(&self) -> Result<(), StreamCacheError> {
+        self.flush_due(now_ms(), true)
     }
 
     /// Read a byte range from cached files on disk (`pread`).
@@ -580,11 +762,13 @@ impl CacheStore {
         let total_want = range.len() as usize;
         let mut buf = vec![0u8; total_want];
 
-        // Prefer complete file if available
+        // Prefer validated complete file if available
         if let Some(cf_path) = complete_file {
-            let file = File::open(&cf_path)?;
-            read_exact_at(&file, range.start, &mut buf)?;
-            return Ok(Bytes::from(buf));
+            if let Ok(file) = File::open(&cf_path) {
+                if read_exact_at(&file, range.start, &mut buf).is_ok() {
+                    return Ok(Bytes::from(buf));
+                }
+            }
         }
 
         let unit_dir = self.units_dir.join(key);
@@ -594,7 +778,11 @@ impl CacheStore {
         while cursor <= range.end {
             let seg = segments
                 .iter()
-                .find(|s| s.len > 0 && cursor >= s.offset && cursor < s.offset + s.len)
+                .find(|s| {
+                    s.len > 0
+                        && cursor >= s.offset
+                        && s.offset.checked_add(s.len).is_some_and(|end| cursor < end)
+                })
                 .ok_or_else(|| {
                     StreamCacheError::CorruptCache(format!(
                         "missing cached byte at offset {cursor} for unit {key}"
@@ -604,7 +792,10 @@ impl CacheStore {
             let seg_end = seg.offset + seg.len - 1;
             let chunk_end = seg_end.min(range.end);
             let chunk_len = (chunk_end - cursor + 1) as usize;
-            let file_offset = cursor - seg.offset;
+            let file_offset = seg
+                .file_offset
+                .checked_add(cursor - seg.offset)
+                .ok_or_else(|| StreamCacheError::CorruptCache("file_offset overflow".into()))?;
 
             let file = File::open(unit_dir.join(&seg.file))?;
             read_exact_at(
@@ -632,14 +823,18 @@ impl CacheStore {
             .map_err(|e| StreamCacheError::Internal(format!("join error: {e}")))?
     }
 
-    /// Assemble multi-segment complete unit into a single `complete.data` file.
-    pub fn assemble_complete_file(&self, key: &str) -> Result<Option<PathBuf>, StreamCacheError> {
-        let (total_len, segments) = {
+    /// Assemble multi-segment complete unit into a single `complete.data` file
+    /// under `WorkingGuard` protection (P2-4).
+    pub fn assemble_complete_file(
+        self: &Arc<Self>,
+        key: &str,
+    ) -> Result<Option<PathBuf>, StreamCacheError> {
+        let (orig_url, total_len, segments) = {
             let units = self.units.read();
             let Some(entry) = units.get(key) else {
                 return Ok(None);
             };
-            if entry.working_count > 0 || !entry.is_complete() {
+            if !entry.is_complete() {
                 return Ok(None);
             }
             if let Some(cf) = entry.complete_file_path(&self.units_dir) {
@@ -651,8 +846,14 @@ impl CacheStore {
             if entry.meta.items.len() <= 1 {
                 return Ok(entry.complete_file_path(&self.units_dir));
             }
-            (total, entry.meta.items.clone())
+            let Ok(u) = Url::parse(&entry.meta.original_url) else {
+                return Ok(None);
+            };
+            (u, total, entry.meta.items.clone())
         };
+
+        // Hold WorkingGuard while assembling to prevent concurrent eviction/deletion
+        let _guard = self.acquire_working(key, &orig_url);
 
         let unit_dir = self.units_dir.join(key);
         let tmp_path = unit_dir.join("complete.tmp");
@@ -665,13 +866,17 @@ impl CacheStore {
         while cursor < total_len {
             let seg = segments
                 .iter()
-                .find(|s| s.len > 0 && cursor >= s.offset && cursor < s.offset + s.len)
+                .find(|s| {
+                    s.len > 0
+                        && cursor >= s.offset
+                        && s.offset.checked_add(s.len).is_some_and(|end| cursor < end)
+                })
                 .ok_or_else(|| {
                     StreamCacheError::CorruptCache(format!("gap during assembly at {cursor}"))
                 })?;
             let seg_end = (seg.offset + seg.len).min(total_len);
             let mut seg_file = File::open(unit_dir.join(&seg.file))?;
-            seg_file.seek(SeekFrom::Start(cursor - seg.offset))?;
+            seg_file.seek(SeekFrom::Start(seg.file_offset + (cursor - seg.offset)))?;
 
             let mut remaining = seg_end - cursor;
             while remaining > 0 {
@@ -689,25 +894,15 @@ impl CacheStore {
         drop(out);
         fs::rename(&tmp_path, &final_path)?;
 
-        let meta_to_write = {
+        let now = now_ms();
+        {
             let mut units = self.units.write();
             if let Some(entry) = units.get_mut(key) {
                 entry.meta.complete_file = Some("complete.data".to_string());
-                entry.meta.updated_at_ms = now_ms();
-                entry.dirty = true;
-                Some(entry.meta.clone())
-            } else {
-                None
-            }
-        };
-
-        if let Some(meta) = meta_to_write {
-            write_meta_atomic(&self.units_dir, &meta, self.fsync_metadata)?;
-            if let Some(entry) = self.units.write().get_mut(key) {
-                entry.dirty = false;
+                entry.mark_dirty(now);
             }
         }
-
+        self.flush_due(now, true)?;
         Ok(Some(final_path))
     }
 
@@ -766,45 +961,22 @@ impl CacheStore {
         }
         Ok(())
     }
-
-    /// Synchronously flush all dirty unit metadata files to disk.
-    pub fn flush_all(&self) -> Result<(), StreamCacheError> {
-        let dirty_metas: Vec<UnitMeta> = {
-            let units = self.units.read();
-            units
-                .values()
-                .filter(|u| u.dirty)
-                .map(|u| u.meta.clone())
-                .collect()
-        };
-
-        for meta in &dirty_metas {
-            write_meta_atomic(&self.units_dir, meta, self.fsync_metadata)?;
-        }
-
-        let mut units = self.units.write();
-        for meta in dirty_metas {
-            if let Some(entry) = units.get_mut(&meta.key) {
-                entry.dirty = false;
-            }
-        }
-        Ok(())
-    }
 }
 
-/// Incremental segment writer using positioned writes (`pwrite`).
-pub struct SegmentWriter {
+/// Exclusive temporary-file write lease backed by positioned writes (`pwrite`).
+pub struct WriteLease {
     store: Arc<CacheStore>,
     key: String,
     offset: u64,
     expected_len: Option<u64>,
-    file_name: String,
+    tmp_name: String,
+    final_name: String,
     file: Arc<File>,
     written: u64,
     finalized: bool,
 }
 
-impl SegmentWriter {
+impl WriteLease {
     pub fn written(&self) -> u64 {
         self.written
     }
@@ -826,97 +998,150 @@ impl SegmentWriter {
             .await
             .map_err(|e| StreamCacheError::Internal(format!("join error: {e}")))??;
 
-        self.written += len;
+        self.written = self
+            .written
+            .checked_add(len)
+            .ok_or_else(|| StreamCacheError::CorruptCache("write length overflow".into()))?;
         Ok(())
     }
 
-    /// Finalize this segment in unit metadata (`complete = true` on normal EOF,
+    /// Commit this lease into unit metadata (`complete = true` on normal EOF,
     /// `false` on interrupted download so written prefix remains reusable).
-    pub fn finalize(mut self, complete: bool) -> Result<(), StreamCacheError> {
+    pub fn commit(mut self, complete: bool) -> Result<(), StreamCacheError> {
         self.finalized = true;
         let expected = self.expected_len.unwrap_or(self.written);
-        self.store.commit_segment(
+        self.store.commit_lease_internal(
             &self.key,
             self.offset,
-            self.file_name.clone(),
+            &self.tmp_name,
+            self.final_name.clone(),
             self.written,
             expected,
             complete,
         )
     }
+
+    /// Discard the temporary file without committing to cache.
+    pub fn abort(mut self) {
+        self.finalized = true;
+        let tmp_path = self.store.units_dir.join(&self.key).join(&self.tmp_name);
+        let _ = fs::remove_file(tmp_path);
+    }
 }
 
-impl Drop for SegmentWriter {
+impl Drop for WriteLease {
     fn drop(&mut self) {
-        if !self.finalized && self.written > 0 {
-            let expected = self.expected_len.unwrap_or(self.written);
-            let _ = self.store.commit_segment(
-                &self.key,
-                self.offset,
-                self.file_name.clone(),
-                self.written,
-                expected,
-                false,
-            );
+        if !self.finalized {
+            if self.written > 0 {
+                let expected = self.expected_len.unwrap_or(self.written);
+                let _ = self.store.commit_lease_internal(
+                    &self.key,
+                    self.offset,
+                    &self.tmp_name,
+                    self.final_name.clone(),
+                    self.written,
+                    expected,
+                    false,
+                );
+            } else {
+                let tmp_path = self.store.units_dir.join(&self.key).join(&self.tmp_name);
+                let _ = fs::remove_file(tmp_path);
+            }
         }
     }
+}
+
+/// Insert `new_item` into `existing`, splitting/trimming any overlapping older items
+/// so the returned list is strictly disjoint, sorted by `offset`, and covers the exact union.
+fn insert_and_split_overlaps(
+    existing: Vec<SegmentItem>,
+    new_item: SegmentItem,
+) -> Vec<SegmentItem> {
+    let new_start = new_item.offset;
+    let new_end = new_item.offset + new_item.len; // exclusive
+
+    let mut out = Vec::with_capacity(existing.len() + 2);
+    for old in existing {
+        if old.len == 0 {
+            continue;
+        }
+        let old_start = old.offset;
+        let old_end = old.offset.saturating_add(old.len); // exclusive
+
+        // Disjoint
+        if old_end <= new_start || old_start >= new_end {
+            out.push(old);
+            continue;
+        }
+        // Prefix surviving before new_start
+        if old_start < new_start {
+            let prefix_len = new_start - old_start;
+            out.push(SegmentItem {
+                offset: old_start,
+                file_offset: old.file_offset,
+                file: old.file.clone(),
+                len: prefix_len,
+                expected_len: prefix_len,
+                created_at_ms: old.created_at_ms,
+                complete: false,
+            });
+        }
+        // Suffix surviving after new_end (zero-copy via file_offset!)
+        if old_end > new_end {
+            let shift = new_end - old_start;
+            let suffix_len = old_end - new_end;
+            out.push(SegmentItem {
+                offset: new_end,
+                file_offset: old.file_offset + shift,
+                file: old.file.clone(),
+                len: suffix_len,
+                expected_len: suffix_len,
+                created_at_ms: old.created_at_ms,
+                complete: false,
+            });
+        }
+    }
+
+    out.push(new_item);
+    out.sort_by_key(|i| i.offset);
+    out
+}
+
+/// Resolve any overlapping items on crash recovery by keeping newer items first
+/// and splitting older ones. Returns `(resolved_items, was_modified)`.
+fn resolve_overlaps(mut items: Vec<SegmentItem>) -> (Vec<SegmentItem>, bool) {
+    // Sort oldest -> newest so newer items split older items via `insert_and_split_overlaps`
+    items.sort_by(|a, b| {
+        a.created_at_ms
+            .cmp(&b.created_at_ms)
+            .then_with(|| a.offset.cmp(&b.offset))
+    });
+
+    let orig = items.clone();
+    let mut acc: Vec<SegmentItem> = Vec::with_capacity(items.len());
+    for item in items {
+        acc = insert_and_split_overlaps(acc, item);
+    }
+
+    let mut orig_sorted = orig;
+    orig_sorted.sort_by_key(|i| i.offset);
+    let modified = acc != orig_sorted;
+    (acc, modified)
 }
 
 fn rebuild_range_set(items: &mut [SegmentItem]) -> RangeSet {
     let mut set = RangeSet::new();
     for item in items.iter() {
         if item.len > 0 {
-            set.insert(ByteRange {
-                start: item.offset,
-                end: item.offset + item.len - 1,
-            });
+            if let Some(end_excl) = item.offset.checked_add(item.len) {
+                set.insert(ByteRange {
+                    start: item.offset,
+                    end: end_excl - 1,
+                });
+            }
         }
     }
     set
-}
-
-fn resolve_overlaps(mut items: Vec<SegmentItem>, unit_dir: &Path) -> Vec<SegmentItem> {
-    // Keep newest items first, trim/drop older overlapping items.
-    items.sort_by(|a, b| {
-        b.created_at_ms
-            .cmp(&a.created_at_ms)
-            .then_with(|| a.offset.cmp(&b.offset))
-    });
-
-    let mut accepted: Vec<SegmentItem> = Vec::with_capacity(items.len());
-    for mut item in items {
-        if item.len == 0 {
-            continue;
-        }
-        let mut keep = true;
-        for newer in &accepted {
-            let n_start = newer.offset;
-            let n_end = newer.offset + newer.len - 1;
-            let o_start = item.offset;
-            let o_end = item.offset + item.len - 1;
-
-            if n_start <= o_start && n_end >= o_end {
-                keep = false;
-                break;
-            }
-            if o_start < n_start && o_end >= n_start {
-                item.len = n_start - o_start;
-                item.complete = false;
-            } else if o_start >= n_start && o_start <= n_end && o_end > n_end {
-                // Cannot cleanly shift file start offset without rewriting; drop older overlapped segment
-                keep = false;
-                break;
-            }
-        }
-        if keep && item.len > 0 {
-            accepted.push(item);
-        } else {
-            let _ = fs::remove_file(unit_dir.join(&item.file));
-        }
-    }
-
-    accepted.sort_by_key(|i| i.offset);
-    accepted
 }
 
 fn write_meta_atomic(
@@ -1030,17 +1255,18 @@ mod tests {
     use streamcache_core::url_key;
     use tempfile::TempDir;
 
-    fn test_store(max_bytes: u64) -> (TempDir, Arc<CacheStore>) {
+    fn test_store(max_bytes: u64, debounce_ms: u64) -> (TempDir, Arc<CacheStore>) {
         let dir = TempDir::new().unwrap();
         let mut cfg = Config::new(dir.path());
         cfg.max_cache_bytes = max_bytes;
+        cfg.metadata_flush_debounce_ms = debounce_ms;
         let store = CacheStore::open(&cfg).unwrap();
         (dir, store)
     }
 
     #[tokio::test]
     async fn write_read_and_assemble_segments() {
-        let (_dir, store) = test_store(1024 * 1024);
+        let (_dir, store) = test_store(1024 * 1024, 0);
         let url = Url::parse("https://example.com/movie.mp4").unwrap();
         let key = url_key(&url);
 
@@ -1050,17 +1276,17 @@ mod tests {
                 .update_response_meta(&key, Some(20), Some(&url), &HeaderMap::new())
                 .unwrap();
 
-            let mut w1 = store.create_segment_writer(&key, 0, Some(10)).unwrap();
+            let mut w1 = store.begin_write_lease(&key, 0, Some(10)).unwrap();
             w1.write_chunk(Bytes::from_static(b"0123456789"))
                 .await
                 .unwrap();
-            w1.finalize(true).unwrap();
+            w1.commit(true).unwrap();
 
-            let mut w2 = store.create_segment_writer(&key, 10, Some(10)).unwrap();
+            let mut w2 = store.begin_write_lease(&key, 10, Some(10)).unwrap();
             w2.write_chunk(Bytes::from_static(b"abcdefghij"))
                 .await
                 .unwrap();
-            w2.finalize(true).unwrap();
+            w2.commit(true).unwrap();
         }
 
         let data = store
@@ -1080,8 +1306,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlap_matrix_splits_prefix_middle_and_suffix_cleanly() {
+        let (dir, store) = test_store(1024 * 1024, 0);
+        let url = Url::parse("https://example.com/overlap.mp4").unwrap();
+        let key = url_key(&url);
+
+        {
+            let _g = store.acquire_working(&key, &url);
+            store
+                .update_response_meta(&key, Some(300), Some(&url), &HeaderMap::new())
+                .unwrap();
+
+            // Write [100, 250) filled with 'A'
+            let mut w1 = store.begin_write_lease(&key, 100, Some(150)).unwrap();
+            w1.write_chunk(Bytes::from(vec![b'A'; 150])).await.unwrap();
+            w1.commit(true).unwrap();
+
+            // Write middle overlap [120, 180) filled with 'B' -> must split old into [100,120) + [180,250)
+            let mut w2 = store.begin_write_lease(&key, 120, Some(60)).unwrap();
+            w2.write_chunk(Bytes::from(vec![b'B'; 60])).await.unwrap();
+            w2.commit(true).unwrap();
+
+            // Write left overlap [0, 110) filled with 'C' -> must trim [100,120) to [110,120)
+            let mut w3 = store.begin_write_lease(&key, 0, Some(110)).unwrap();
+            w3.write_chunk(Bytes::from(vec![b'C'; 110])).await.unwrap();
+            w3.commit(true).unwrap();
+        }
+
+        let item = store.cache_item(&key).unwrap();
+        assert_eq!(item.cached_len, 250);
+        assert_eq!(item.valid_ranges, vec![(0, 249)]);
+
+        let all = store
+            .read_range(key.clone(), ByteRange { start: 0, end: 249 })
+            .await
+            .unwrap();
+        assert_eq!(&all[0..110], &[b'C'; 110][..]);
+        assert_eq!(&all[110..120], &[b'A'; 10][..]);
+        assert_eq!(&all[120..180], &[b'B'; 60][..]);
+        assert_eq!(&all[180..250], &[b'A'; 70][..]);
+
+        // Reopen from disk and verify exact persistence
+        let mut cfg = Config::new(dir.path());
+        cfg.metadata_flush_debounce_ms = 0;
+        let reopened = CacheStore::open(&cfg).unwrap();
+        let all2 = reopened
+            .read_range(key, ByteRange { start: 0, end: 249 })
+            .await
+            .unwrap();
+        assert_eq!(all2, all);
+    }
+
+    #[tokio::test]
+    async fn concurrent_same_offset_leases_do_not_truncate_each_other() {
+        let (_dir, store) = test_store(1024 * 1024, 0);
+        let url = Url::parse("https://example.com/conc.mp4").unwrap();
+        let key = url_key(&url);
+        let _g = store.acquire_working(&key, &url);
+
+        let mut w1 = store.begin_write_lease(&key, 0, Some(10)).unwrap();
+        let mut w2 = store.begin_write_lease(&key, 0, Some(10)).unwrap();
+        w1.write_chunk(Bytes::from_static(b"1111111111"))
+            .await
+            .unwrap();
+        w2.write_chunk(Bytes::from_static(b"2222222222"))
+            .await
+            .unwrap();
+        w1.commit(true).unwrap();
+        w2.commit(true).unwrap();
+
+        let data = store
+            .read_range(key, ByteRange { start: 0, end: 9 })
+            .await
+            .unwrap();
+        assert_eq!(&data[..], b"2222222222");
+    }
+
+    #[tokio::test]
+    async fn metadata_debounce_batches_flushes_until_force_flush() {
+        let (dir, store) = test_store(1024 * 1024, 60_000);
+        let url = Url::parse("https://example.com/debounce.mp4").unwrap();
+        let key = url_key(&url);
+
+        {
+            let _g = store.acquire_working(&key, &url);
+            for i in 0..10u64 {
+                let mut w = store.begin_write_lease(&key, i * 10, Some(10)).unwrap();
+                w.write_chunk(Bytes::from(vec![i as u8; 10])).await.unwrap();
+                w.commit(true).unwrap();
+            }
+        }
+
+        // With 60s debounce, zero disk flushes happened yet
+        assert_eq!(store.metadata_flush_count(), 0);
+
+        store.flush_all().unwrap();
+        assert_eq!(store.metadata_flush_count(), 1);
+
+        let cfg = Config::new(dir.path());
+        let reopened = CacheStore::open(&cfg).unwrap();
+        assert_eq!(reopened.cache_item(&key).unwrap().cached_len, 100);
+    }
+
+    #[tokio::test]
     async fn lru_eviction_and_working_protection() {
-        let (_dir, store) = test_store(20);
+        let (_dir, store) = test_store(20, 0);
         let u1 = Url::parse("https://example.com/1.mp4").unwrap();
         let u2 = Url::parse("https://example.com/2.mp4").unwrap();
         let u3 = Url::parse("https://example.com/3.mp4").unwrap();
@@ -1091,10 +1420,9 @@ mod tests {
 
         {
             let _g1 = store.acquire_working(&k1, &u1);
-            let mut w = store.create_segment_writer(&k1, 0, Some(10)).unwrap();
+            let mut w = store.begin_write_lease(&k1, 0, Some(10)).unwrap();
             w.write_chunk(Bytes::from(vec![1u8; 10])).await.unwrap();
-            w.finalize(true).unwrap();
-            // Active unit cannot be deleted
+            w.commit(true).unwrap();
             assert_eq!(store.delete_url(&k1), Err(StreamCacheError::Busy));
         }
 
@@ -1102,32 +1430,36 @@ mod tests {
 
         let _g2 = store.acquire_working(&k2, &u2);
         {
-            let mut w = store.create_segment_writer(&k2, 0, Some(10)).unwrap();
+            let mut w = store.begin_write_lease(&k2, 0, Some(10)).unwrap();
             w.write_chunk(Bytes::from(vec![2u8; 10])).await.unwrap();
-            w.finalize(true).unwrap();
+            w.commit(true).unwrap();
         }
 
-        // Now cache is 20/20. Adding 10 bytes for u3 should evict idle u1 (not active u2).
         {
             let _g3 = store.acquire_working(&k3, &u3);
-            let mut w = store.create_segment_writer(&k3, 0, Some(10)).unwrap();
+            let mut w = store.begin_write_lease(&k3, 0, Some(10)).unwrap();
             w.write_chunk(Bytes::from(vec![3u8; 10])).await.unwrap();
-            w.finalize(true).unwrap();
+            w.commit(true).unwrap();
         }
 
         assert!(store.cache_item(&k1).is_none());
         assert!(store.cache_item(&k2).is_some());
         assert!(store.cache_item(&k3).is_some());
 
-        // Attempting to fit 15 bytes while u2 (10 bytes) is still active -> evicts u3, still fits 10+15=25 > 20 -> CacheFull
         assert_eq!(store.evict_for(15), Err(StreamCacheError::CacheFull));
+        // set_max_cache_bytes below active working size returns CacheFull (P2-3)
+        assert_eq!(
+            store.set_max_cache_bytes(5),
+            Err(StreamCacheError::CacheFull)
+        );
     }
 
     #[tokio::test]
-    async fn crash_recovery_quarantines_corrupt_and_clamps_truncated() {
+    async fn crash_recovery_quarantines_corrupt_cleans_orphans_and_clamps_truncated() {
         let dir = TempDir::new().unwrap();
         let mut cfg = Config::new(dir.path());
         cfg.max_cache_bytes = 1024 * 1024;
+        cfg.metadata_flush_debounce_ms = 0;
 
         let url = Url::parse("https://example.com/recover.mp4").unwrap();
         let key = url_key(&url);
@@ -1138,24 +1470,27 @@ mod tests {
             store
                 .update_response_meta(&key, Some(100), Some(&url), &HeaderMap::new())
                 .unwrap();
-            let mut w = store.create_segment_writer(&key, 0, Some(50)).unwrap();
+            let mut w = store.begin_write_lease(&key, 0, Some(50)).unwrap();
             w.write_chunk(Bytes::from(vec![7u8; 50])).await.unwrap();
-            w.finalize(true).unwrap();
+            w.commit(true).unwrap();
         }
 
-        // Simulate crash: truncate segment file to 20 bytes, add orphan .seg, add corrupt .json
-        let seg_path = dir.path().join("units").join(&key).join("0.seg");
+        // Truncate committed segment file to 20 bytes, add orphan .seg, orphan unit dir, corrupt .json
+        let unit_dir = dir.path().join("units").join(&key);
+        let seg_file = fs::read_dir(&unit_dir)
+            .unwrap()
+            .flatten()
+            .find(|e| e.path().extension().and_then(|s| s.to_str()) == Some("seg"))
+            .unwrap()
+            .path();
         File::options()
             .write(true)
-            .open(&seg_path)
+            .open(&seg_file)
             .unwrap()
             .set_len(20)
             .unwrap();
-        fs::write(
-            dir.path().join("units").join(&key).join("999.seg"),
-            b"orphan",
-        )
-        .unwrap();
+        fs::write(unit_dir.join("999.seg"), b"orphan").unwrap();
+        fs::create_dir_all(dir.path().join("units").join("orphan_dir_without_json")).unwrap();
         fs::write(
             dir.path().join("units").join("badkey.json"),
             b"{not valid json",
@@ -1165,7 +1500,12 @@ mod tests {
         let reopened = CacheStore::open(&cfg).unwrap();
         let item = reopened.cache_item(&key).unwrap();
         assert_eq!(item.cached_len, 20);
-        assert!(!dir.path().join("units").join(&key).join("999.seg").exists());
+        assert!(!unit_dir.join("999.seg").exists());
+        assert!(!dir
+            .path()
+            .join("units")
+            .join("orphan_dir_without_json")
+            .exists());
         assert!(dir.path().join("units").join(".corrupt").exists());
     }
 }

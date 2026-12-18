@@ -34,39 +34,33 @@ pub fn proxy_url(base: &str, token: &str, original_url: &Url) -> Result<String, 
 }
 
 /// Parse and validate a request path against `expected_token`.
+/// Rejects empty path segments (e.g. `/v1//token/...`) and compares tokens in constant time.
 pub fn parse_proxy_path(path: &str, expected_token: &str) -> Result<ProxyTarget, StreamCacheError> {
-    // Strip query string if caller passed path+query.
     let path_only = path.split('?').next().unwrap_or(path);
-    let mut parts = path_only.split('/').filter(|s| !s.is_empty());
+    let stripped = path_only
+        .strip_prefix('/')
+        .ok_or_else(|| StreamCacheError::InvalidRoute("path must start with /".into()))?;
+    let parts: Vec<&str> = stripped.split('/').collect();
+    if parts.len() != 4 || parts.iter().any(|s| s.is_empty()) {
+        return Err(StreamCacheError::InvalidRoute(
+            "expected /v1/<token>/<b64>/<filename>".into(),
+        ));
+    }
 
-    let version = parts
-        .next()
-        .ok_or_else(|| StreamCacheError::InvalidRoute("empty path".into()))?;
+    let version = parts[0];
     if version != "v1" {
         return Err(StreamCacheError::InvalidRoute(format!(
             "unknown route prefix: {version}"
         )));
     }
 
-    let token = parts
-        .next()
-        .ok_or_else(|| StreamCacheError::InvalidRoute("missing token".into()))?;
-    if token != expected_token {
+    let token = parts[1];
+    if !constant_time_eq(token.as_bytes(), expected_token.as_bytes()) {
         return Err(StreamCacheError::Forbidden("invalid session token".into()));
     }
 
-    let b64 = parts
-        .next()
-        .ok_or_else(|| StreamCacheError::InvalidRoute("missing encoded url".into()))?;
-    let filename = parts
-        .next()
-        .ok_or_else(|| StreamCacheError::InvalidRoute("missing filename".into()))?;
-
-    if parts.next().is_some() {
-        return Err(StreamCacheError::InvalidRoute(
-            "unexpected extra path segments".into(),
-        ));
-    }
+    let b64 = parts[2];
+    let filename = parts[3];
 
     // Limit base64 input size to prevent excessive allocation on malicious paths.
     if b64.len() > 16 * 1024 {
@@ -94,6 +88,17 @@ pub fn parse_proxy_path(path: &str, expected_token: &str) -> Result<ProxyTarget,
         original_url,
         filename: filename.to_string(),
     })
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Extract and sanitize the last path segment of `url`, preserving its file

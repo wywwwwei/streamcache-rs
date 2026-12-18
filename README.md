@@ -32,8 +32,9 @@ streamcache-proxy (tokio + hyper 1.x)
 | Crate | Purpose |
 |---|---|
 | `streamcache-core` | Pure logic: `ByteRange`, `RangeSet`, `SourcePlan`, proxy routing, HLS parser/rewriter, `Transport` trait, `Config`, `StreamCacheError`. Zero HTTP server or platform dependencies. |
-| `streamcache-cache` | Sparse `<offset>.seg` disk storage (`pwrite`/`pread`), atomic metadata persistence, crash recovery & quarantine, LRU eviction, optional `complete.data` assembly. |
-| `streamcache-engine` | `CacheEngine`, `Reader`, bounded-channel backpressure (`FlowControl::{Continue, Pause}`), prefetching, progressive & HLS VOD preloading. |
+| `streamcache-cache` | Sparse `<offset>.seg` disk storage (`pwrite`/`pread`), unique temp-file write leases, disjoint overlap splitting, generation-based debounced metadata persistence, crash recovery, LRU eviction, optional `complete.data` assembly. |
+| `streamcache-downloader` | Single-flight `DownloadCoordinator`, byte-accounted `FlowGate` backpressure, unified upstream response validation, per-chunk idle timeout, and background prefetch-to-disk. |
+| `streamcache-engine` | `CacheEngine`, sequential `Reader` state machine, `HlsService` (redirect `final_url`, live TTL), and `JoinSet`-based progressive & HLS VOD preloading. |
 | `streamcache-proxy` | Local `tokio` + `hyper 1.x` HTTP/1.1 proxy with deferred response headers, hop-by-hop filtering, streaming `Body`, and cancel-on-drop. |
 | `streamcache-uniffi` | UniFFI facade (`StreamCacheEngine`, `TransportCallback`, `LoaderHandleFfi`) with `catch_unwind` FFI safety. |
 | `streamcache-transport-http` | Optional `reqwest` `Transport` for CLI, desktop, and integration tests. |

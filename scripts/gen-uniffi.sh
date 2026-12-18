@@ -10,8 +10,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 LIB_PATH="${ROOT_DIR}/target/debug/libstreamcache_uniffi.${LIB_EXT}"
 
-uniffi-bindgen generate --library "${LIB_PATH}" --language swift \
+uniffi-bindgen generate --config "${ROOT_DIR}/crates/streamcache-uniffi/uniffi.toml" --library "${LIB_PATH}" --language swift \
   --out-dir "${ROOT_DIR}/bindings/ios/StreamCacheKit/Sources/StreamCacheKit/Generated"
-uniffi-bindgen generate --library "${LIB_PATH}" --language kotlin \
+uniffi-bindgen generate --config "${ROOT_DIR}/crates/streamcache-uniffi/uniffi.toml" --library "${LIB_PATH}" --language kotlin \
   --out-dir "${ROOT_DIR}/bindings/android/streamcache-kit/src/main/kotlin"
 echo "==> UniFFI Swift & Kotlin bindings generated."

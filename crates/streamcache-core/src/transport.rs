@@ -55,6 +55,26 @@ impl HeaderMap {
     }
 }
 
+/// Timeout and redirect options passed to `Transport::start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransportOptions {
+    pub connect_timeout_ms: u64,
+    pub header_timeout_ms: u64,
+    pub idle_timeout_ms: u64,
+    pub follow_redirects: bool,
+}
+
+impl Default for TransportOptions {
+    fn default() -> Self {
+        Self {
+            connect_timeout_ms: 10_000,
+            header_timeout_ms: 30_000,
+            idle_timeout_ms: 30_000,
+            follow_redirects: true,
+        }
+    }
+}
+
 /// Request issued by the cache engine to the platform `Transport`.
 #[derive(Debug, Clone)]
 pub struct UpstreamRequest {
@@ -62,6 +82,7 @@ pub struct UpstreamRequest {
     pub headers: HeaderMap,
     pub range: Option<RangeSpec>,
     pub timeout_ms: u64,
+    pub idle_timeout_ms: u64,
     pub follow_redirects: bool,
 }
 

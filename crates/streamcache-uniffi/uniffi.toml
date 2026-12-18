@@ -1,0 +1,6 @@
+[bindings.swift]
+module_name = "StreamCacheCore"
+ffi_module_name = "StreamCacheCoreFFI"
+
+[bindings.kotlin]
+package_name = "uniffi.streamcache_uniffi"

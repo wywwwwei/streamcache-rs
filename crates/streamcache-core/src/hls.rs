@@ -65,7 +65,7 @@ pub fn parse_playlist(
             } else if line.starts_with("#EXT-X-ENDLIST") {
                 has_endlist = true;
             }
-            if let Some(attr_uri) = extract_uri_attribute(line) {
+            for attr_uri in extract_all_uri_attributes(line) {
                 if let Some(abs) = resolve_http_url(playlist_url, attr_uri) {
                     auxiliary_uris.push(abs);
                 }
@@ -158,12 +158,19 @@ fn resolve_http_url(base: &Url, reference: &str) -> Option<Url> {
     }
 }
 
-fn extract_uri_attribute(line: &str) -> Option<&str> {
+fn extract_all_uri_attributes(line: &str) -> Vec<&str> {
     let marker = "URI=\"";
-    let idx = line.find(marker)?;
-    let rest = &line[idx + marker.len()..];
-    let end = rest.find('"')?;
-    Some(&rest[..end])
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(idx) = rest.find(marker) {
+        let after = &rest[idx + marker.len()..];
+        let Some(end) = after.find('"') else {
+            break;
+        };
+        out.push(&after[..end]);
+        rest = &after[end + 1..];
+    }
+    out
 }
 
 fn rewrite_tag_uri_attribute<F>(line: &str, playlist_url: &Url, proxy_url_fn: &F) -> String
@@ -171,28 +178,36 @@ where
     F: Fn(&Url) -> Result<String, StreamCacheError>,
 {
     let marker = "URI=\"";
-    let Some(idx) = line.find(marker) else {
-        return line.to_string();
-    };
-    let value_start = idx + marker.len();
-    let Some(rel_end) = line[value_start..].find('"') else {
-        return line.to_string();
-    };
-    let value_end = value_start + rel_end;
-    let raw_uri = &line[value_start..value_end];
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
 
-    let Some(abs) = resolve_http_url(playlist_url, raw_uri) else {
-        tracing::warn!(uri = %raw_uri, "skipping non-http(s) or invalid HLS attribute URI");
-        return line.to_string();
-    };
-
-    match proxy_url_fn(&abs) {
-        Ok(proxied) => format!("{}{}{}", &line[..value_start], proxied, &line[value_end..]),
-        Err(e) => {
-            tracing::warn!(uri = %raw_uri, error = %e, "failed to proxy HLS attribute URI");
-            line.to_string()
+    while let Some(idx) = rest.find(marker) {
+        let value_start = idx + marker.len();
+        out.push_str(&rest[..value_start]);
+        let after = &rest[value_start..];
+        let Some(rel_end) = after.find('"') else {
+            out.push_str(after);
+            return out;
+        };
+        let raw_uri = &after[..rel_end];
+        match resolve_http_url(playlist_url, raw_uri) {
+            Some(abs) => match proxy_url_fn(&abs) {
+                Ok(proxied) => out.push_str(&proxied),
+                Err(e) => {
+                    tracing::warn!(uri = %raw_uri, error = %e, "failed to proxy HLS attribute URI");
+                    out.push_str(raw_uri);
+                }
+            },
+            None => {
+                tracing::warn!(uri = %raw_uri, "skipping non-http(s) or invalid HLS attribute URI");
+                out.push_str(raw_uri);
+            }
         }
+        out.push('"');
+        rest = &after[rel_end + 1..];
     }
+    out.push_str(rest);
+    out
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/streamcache-core",
     "crates/streamcache-cache",
+    "crates/streamcache-downloader",
     "crates/streamcache-engine",
     "crates/streamcache-proxy",
     "crates/streamcache-transport-http",
@@ -22,6 +23,7 @@ repository = "https://github.com/wywwwwei/streamcache-rs"
 [workspace.dependencies]
 streamcache-core = { path = "crates/streamcache-core" }
 streamcache-cache = { path = "crates/streamcache-cache" }
+streamcache-downloader = { path = "crates/streamcache-downloader" }
 streamcache-engine = { path = "crates/streamcache-engine" }
 streamcache-proxy = { path = "crates/streamcache-proxy" }
 streamcache-transport-http = { path = "crates/streamcache-transport-http" }

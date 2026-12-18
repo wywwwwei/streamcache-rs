@@ -3,10 +3,10 @@ package com.streamcache
 import okhttp3.OkHttpClient
 import uniffi.streamcache_uniffi.BindHostFfi
 import uniffi.streamcache_uniffi.CacheItemFfi
-import uniffi.streamcache_uniffi.StreamCacheConfig
-import uniffi.streamcache_uniffi.StreamCacheEngine
 import uniffi.streamcache_uniffi.LoaderHandleFfi
 import uniffi.streamcache_uniffi.ProxyInfoFfi
+import uniffi.streamcache_uniffi.StreamCacheConfig
+import uniffi.streamcache_uniffi.StreamCacheEngine
 import java.io.File
 
 /**
@@ -20,19 +20,27 @@ object StreamCache {
         cacheDir: File,
         maxCacheBytes: Long = 500L * 1024L * 1024L,
         bindHost: BindHostFfi = BindHostFfi.LOCALHOST,
+        advertiseHost: String? = null,
         port: Int = 0,
+        followRedirects: Boolean = true,
         okHttpClient: OkHttpClient = OkHttpClient()
     ) {
+        close()
         cacheDir.mkdirs()
         val cfg = StreamCacheConfig(
             cacheDir = cacheDir.absolutePath,
             bindHost = bindHost,
+            advertiseHost = advertiseHost,
             port = port.toUShort(),
             maxCacheBytes = maxCacheBytes.toULong(),
             downloadTimeoutMs = 30_000u,
+            idleTimeoutMs = 30_000u,
+            followRedirects = followRedirects,
+            allowMissingContentType = false,
             passthroughUnaccepted = false,
             cacheVodPlaylists = true,
             cacheLivePlaylists = false,
+            livePlaylistTtlMs = 2_000u,
             hlsPreloadConcurrency = 2u,
             sessionToken = null,
             extraRequestHeaders = emptyMap()
@@ -40,6 +48,12 @@ object StreamCache {
         val instance = StreamCacheEngine(cfg)
         instance.setTransport(OkHttpTransport(instance, okHttpClient))
         core = instance
+    }
+
+    fun close() {
+        val old = core
+        core = null
+        old?.close()
     }
 
     fun startProxy(): ProxyInfoFfi =

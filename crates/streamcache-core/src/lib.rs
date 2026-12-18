@@ -3,6 +3,7 @@ pub mod error;
 pub mod hls;
 pub mod planner;
 pub mod range;
+pub mod response;
 pub mod route;
 pub mod transport;
 
@@ -18,8 +19,9 @@ pub use hls::{
 };
 pub use planner::{plan_sources, NetworkRange, SourcePlan};
 pub use range::{ByteRange, ContentRange, RangeSet, RangeSpec, RequestedRange};
+pub use response::{validate_response, ResponsePolicy, ValidatedResponse};
 pub use route::{parse_proxy_path, proxy_url, sanitize_filename, ProxyTarget, PING_PATH};
 pub use transport::{
-    FlowControl, HeaderMap, Transport, TransportEvents, TransportTask, UpstreamRequest,
-    UpstreamResponseMeta,
+    FlowControl, HeaderMap, Transport, TransportEvents, TransportOptions, TransportTask,
+    UpstreamRequest, UpstreamResponseMeta,
 };
