@@ -138,6 +138,28 @@ exoPlayer.play()
 
 ---
 
+## 性能对比（iOS `AVPlayer`）
+
+在 iOS 模拟器上，针对限速本地源站 `streamcache-cli bench-origin`，对 `streamcache-rs`、[ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) 与原生直连 `AVPlayer` 进行 3 轮 ABBA 交替对比测试（36/36 全通过，Seek 为 `50% → 90% → 10%` 均值）：
+
+| 场景 | 指标（中位数） | `streamcache-rs` | `KTVHTTPCache` | 原生 `AVPlayer` | 结论 |
+|---|---|---:|---:|---:|---|
+| **`cold-mp4-15mb`** | TTFB | **417.5 ms** | 429.6 ms | 328.4 ms | 快于 `KTVHTTPCache` 12 ms |
+| | Seek | **1551.2 ms** | 1643.5 ms | 1517.0 ms | 快于 `KTVHTTPCache` 92 ms，贴近直连 |
+| **`warm-mp4-15mb`** | TTFB | **56.7 ms** | 62.7 ms | 315.6 ms | 比直连快 **5.6x**，快于 `KTVHTTPCache` 9.6% |
+| | Seek | 276.1 ms | **215.8 ms** | 1525.7 ms | 比直连快 **5.5x**，尾延迟更稳（最差 342 vs 541 ms） |
+| **`cold-hls-vod`** | TTFB | 1312.5 ms | 1306.4 ms | 1287.5 ms | 代理开销接近零 |
+| | Seek | 4511.5 ms | 4509.5 ms | 4967.6 ms | 比直连快 ~456 ms（回跳 `10%` 命中已缓存分片） |
+| **`warm-hls-vod`** | TTFB | **110.2 ms** | 114.8 ms | 1293.8 ms | 比直连快 **11.7x**，快于 `KTVHTTPCache` 4.0% |
+| | Seek | **97.3 ms** | 108.2 ms | 4971.3 ms | 比直连快 **51.1x**，快于 `KTVHTTPCache` **10.1%** |
+
+**核心结论：**
+- **热缓存加速显著**：相比无缓存原生 `AVPlayer`，热播 MP4 起播/Seek 提速 **5.5x–5.6x**，热播 HLS 起播提速 **11.7x**、Seek 提速 **51.1x**。
+- **对比老版 `KTVHTTPCache` 持平或小幅胜出**：在 MP4 冷/热 TTFB、MP4 冷 Seek、HLS 热 TTFB/Seek 以及稳态峰值内存（Run 3 为 `90.2–98.9 MiB` vs `93.5–99.7 MiB`）上全面打平或领先。
+- **磁盘缓存确定性高**：`warm-hls-vod` 三轮落盘大小完全恒定在 `14,503,004 B`（与 `KTVHTTPCache` 字节级一致），播放器销毁后无孤儿后台预取残留。
+
+---
+
 ## 核心配置项
 
 | 配置项 | 默认值 | 说明 |

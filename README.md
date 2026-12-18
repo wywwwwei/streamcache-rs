@@ -138,6 +138,28 @@ exoPlayer.play()
 
 ---
 
+## Benchmarks (iOS `AVPlayer`)
+
+Three-way comparison against [ChangbaDevs/KTVHTTPCache](https://github.com/ChangbaDevs/KTVHTTPCache) and uncached native `AVPlayer` on iOS Simulator against a throttled local `streamcache-cli bench-origin` (3-round ABBA ordering, 36/36 pass, Seek averaged across `50% → 90% → 10%`):
+
+| Scenario | Metric (Median) | `streamcache-rs` | `KTVHTTPCache` | Direct `AVPlayer` | Summary |
+|---|---|---:|---:|---:|---|
+| **`cold-mp4-15mb`** | TTFB | **417.5 ms** | 429.6 ms | 328.4 ms | 12 ms faster than `KTVHTTPCache` |
+| | Seek | **1551.2 ms** | 1643.5 ms | 1517.0 ms | 92 ms faster than `KTVHTTPCache`, close to direct |
+| **`warm-mp4-15mb`** | TTFB | **56.7 ms** | 62.7 ms | 315.6 ms | **5.6x** faster than direct, 9.6% faster than `KTVHTTPCache` |
+| | Seek | 276.1 ms | **215.8 ms** | 1525.7 ms | **5.5x** faster than direct, lower tail variance (max 342 vs 541 ms) |
+| **`cold-hls-vod`** | TTFB | 1312.5 ms | 1306.4 ms | 1287.5 ms | Virtually zero proxy overhead |
+| | Seek | 4511.5 ms | 4509.5 ms | 4967.6 ms | ~456 ms faster than direct (cached segment hit on `10%` seek) |
+| **`warm-hls-vod`** | TTFB | **110.2 ms** | 114.8 ms | 1293.8 ms | **11.7x** faster than direct, 4.0% faster than `KTVHTTPCache` |
+| | Seek | **97.3 ms** | 108.2 ms | 4971.3 ms | **51.1x** faster than direct, **10.1%** faster than `KTVHTTPCache` |
+
+**Key Takeaways:**
+- **Hot cache speedups**: Up to **5.6x** faster MP4 startup/seek, **11.7x** faster HLS startup, and **51.1x** faster HLS seek compared to uncached `AVPlayer`.
+- **Parity & wins vs. legacy `KTVHTTPCache`**: Matches or outperforms `KTVHTTPCache` on cold/warm MP4 TTFB, cold MP4 seek, warm HLS TTFB/seek, and steady-state peak memory (`90.2–98.9 MiB` vs. `93.5–99.7 MiB` in Run 3).
+- **Deterministic disk accounting**: `warm-hls-vod` commits `14,503,004` bytes identically across all 3 runs (byte-for-byte identical to `KTVHTTPCache`), with zero orphaned prefetch traffic after playback stops.
+
+---
+
 ## Configuration Reference
 
 | Option | Default | Description |
