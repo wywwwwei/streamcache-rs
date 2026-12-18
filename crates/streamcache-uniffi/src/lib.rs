@@ -655,7 +655,7 @@ impl StreamCacheEngine {
     }
 
     pub fn delete_all_caches(&self) -> Result<(), StreamCacheFfiError> {
-        guard_ffi(|| self.engine.store().delete_all().map_err(Into::into))
+        guard_ffi(|| self.engine.delete_all_caches().map_err(Into::into))
     }
 
     pub fn flush_metadata(&self) -> Result<(), StreamCacheFfiError> {

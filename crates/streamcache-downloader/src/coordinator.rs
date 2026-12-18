@@ -87,6 +87,24 @@ impl Drop for SubscriberGuard {
     }
 }
 
+/// Ties a background prefetch job's lifetime to the `Reader` that spawned it.
+/// When all prefetch owners drop and no foreground subscriber has taken over,
+/// cancels the upstream download so closing/seeking a player does not leak
+/// background traffic or hold `WorkingGuard` locks on idle units.
+pub struct PrefetchGuard {
+    state: Arc<JobShared>,
+}
+
+impl Drop for PrefetchGuard {
+    fn drop(&mut self) {
+        let mut inner = self.state.inner.lock();
+        inner.prefetch_refs = inner.prefetch_refs.saturating_sub(1);
+        if inner.background && inner.subscribers == 0 && inner.prefetch_refs == 0 {
+            self.state.cancel.cancel();
+        }
+    }
+}
+
 struct JobShared {
     cancel: CancellationToken,
     inner: Mutex<JobInner>,
@@ -96,6 +114,7 @@ struct JobShared {
 struct JobInner {
     validated: Option<Result<(ValidatedResponse, Url), StreamCacheError>>,
     subscribers: usize,
+    prefetch_refs: usize,
     background: bool,
     emitted_any: bool,
     live_txs: Vec<mpsc::Sender<Result<Bytes, StreamCacheError>>>,
@@ -216,17 +235,31 @@ impl DownloadCoordinator {
 
     /// Trigger a background prefetch job that writes directly to `CacheStore`
     /// without blocking or buffering in a foreground reader (fixes P1-3).
-    pub fn prefetch(self: &Arc<Self>, transport: Arc<dyn Transport>, spec: JobSpec) {
+    ///
+    /// Returns a `PrefetchGuard` that cancels the background job on drop if no
+    /// foreground subscriber has coalesced onto it and no other prefetch owner remains.
+    pub fn prefetch(
+        self: &Arc<Self>,
+        transport: Arc<dyn Transport>,
+        spec: JobSpec,
+    ) -> Option<PrefetchGuard> {
         let fkey = FlightKey {
             cache_key: spec.cache_key.clone(),
             range_kind: spec.range.into(),
         };
         let mut flights = self.flights.lock();
-        if flights
+        if let Some(existing) = flights
             .get(&fkey)
-            .is_some_and(|j| !j.shared.cancel.is_cancelled())
+            .filter(|j| !j.shared.cancel.is_cancelled())
         {
-            return;
+            let mut inner = existing.shared.inner.lock();
+            if inner.background {
+                inner.prefetch_refs += 1;
+                return Some(PrefetchGuard {
+                    state: Arc::clone(&existing.shared),
+                });
+            }
+            return None;
         }
         let job = self.spawn_job(fkey.clone(), transport, spec.clone(), true, None);
         tracing::debug!(
@@ -234,7 +267,54 @@ impl DownloadCoordinator {
             range = ?spec.range,
             "background prefetch job started"
         );
+        let guard = PrefetchGuard {
+            state: Arc::clone(&job.shared),
+        };
         flights.insert(fkey, job);
+        Some(guard)
+    }
+
+    /// Cancel all purely background prefetch jobs (`background == true && subscribers == 0`).
+    /// Returns the number of jobs cancelled.
+    pub fn cancel_background_jobs(&self) -> usize {
+        let flights = self.flights.lock();
+        let mut cancelled = 0usize;
+        for job in flights.values() {
+            let inner = job.shared.inner.lock();
+            if inner.background && inner.subscribers == 0 && !job.shared.cancel.is_cancelled() {
+                job.shared.cancel.cancel();
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            tracing::debug!(cancelled = cancelled, "cancelled background prefetch jobs");
+        }
+        cancelled
+    }
+
+    /// Cancel purely background prefetch jobs for a specific `cache_key`.
+    /// Returns the number of jobs cancelled.
+    pub fn cancel_background_jobs_for(&self, cache_key: &str) -> usize {
+        let flights = self.flights.lock();
+        let mut cancelled = 0usize;
+        for (fkey, job) in flights.iter() {
+            if fkey.cache_key != cache_key {
+                continue;
+            }
+            let inner = job.shared.inner.lock();
+            if inner.background && inner.subscribers == 0 && !job.shared.cancel.is_cancelled() {
+                job.shared.cancel.cancel();
+                cancelled += 1;
+            }
+        }
+        if cancelled > 0 {
+            tracing::debug!(
+                key = %&cache_key[..cache_key.len().min(12)],
+                cancelled = cancelled,
+                "cancelled background prefetch jobs for key"
+            );
+        }
+        cancelled
     }
 
     fn spawn_job(
@@ -247,6 +327,7 @@ impl DownloadCoordinator {
     ) -> Arc<ActiveJob> {
         let (done_tx, done_rx) = watch::channel(None);
         let subscribers = usize::from(initial_tx.is_some());
+        let prefetch_refs = usize::from(background);
         let live_txs = initial_tx.into_iter().collect();
 
         let shared = Arc::new(JobShared {
@@ -254,6 +335,7 @@ impl DownloadCoordinator {
             inner: Mutex::new(JobInner {
                 validated: None,
                 subscribers,
+                prefetch_refs,
                 background,
                 emitted_any: false,
                 live_txs,

@@ -139,7 +139,13 @@ impl CacheEngine {
 
     pub fn delete_cache_by_url(&self, url: &Url) -> Result<(), StreamCacheError> {
         let (_, key) = self.config.cache_key_for_url(url);
+        self.coordinator.cancel_background_jobs_for(&key);
         self.store.delete_url(&key)
+    }
+
+    pub fn delete_all_caches(&self) -> Result<(), StreamCacheError> {
+        self.coordinator.cancel_background_jobs();
+        self.store.delete_all()
     }
 
     pub fn flush_metadata(&self) -> Result<(), StreamCacheError> {

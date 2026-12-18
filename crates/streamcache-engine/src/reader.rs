@@ -7,7 +7,7 @@ use streamcache_core::{
     plan_sources, ByteRange, Config, ContentRange, HeaderMap, NetworkRange, RequestedRange,
     SourcePlan, StreamCacheError, Transport,
 };
-use streamcache_downloader::{DownloadCoordinator, JobSpec, JobSubscription};
+use streamcache_downloader::{DownloadCoordinator, JobSpec, JobSubscription, PrefetchGuard};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -51,6 +51,7 @@ pub struct Reader {
     plan_index: usize,
     prepared: Option<PreparedResponse>,
     pending_subs: BTreeMap<usize, JobSubscription>,
+    prefetch_guards: BTreeMap<usize, PrefetchGuard>,
     active_source: Option<ActiveSource>,
     bytes_read: u64,
     cache_hit_bytes: u64,
@@ -86,6 +87,7 @@ impl Reader {
             plan_index: 0,
             prepared: None,
             pending_subs: BTreeMap::new(),
+            prefetch_guards: BTreeMap::new(),
             active_source: None,
             bytes_read: 0,
             cache_hit_bytes: 0,
@@ -129,7 +131,7 @@ impl Reader {
             .await
     }
 
-    fn trigger_prefetch(&self, from_index: usize) {
+    fn trigger_prefetch(&mut self, from_index: usize) {
         let max_prefetch = self.config.max_prefetch_network_sources as usize;
         if max_prefetch == 0 {
             return;
@@ -145,6 +147,10 @@ impl Reader {
             if self.pending_subs.contains_key(&idx) {
                 continue;
             }
+            if self.prefetch_guards.contains_key(&idx) {
+                started += 1;
+                continue;
+            }
             if let SourcePlan::Network { range } = self.plans[idx] {
                 let spec = JobSpec {
                     cache_key: self.key.clone(),
@@ -154,7 +160,9 @@ impl Reader {
                     headers: self.request.headers.clone(),
                     persist: true,
                 };
-                self.coordinator.prefetch(Arc::clone(transport), spec);
+                if let Some(guard) = self.coordinator.prefetch(Arc::clone(transport), spec) {
+                    self.prefetch_guards.insert(idx, guard);
+                }
                 started += 1;
             }
         }
@@ -426,6 +434,7 @@ impl Reader {
                     if let NetworkRange::Closed(want) = range {
                         if let Some(snap) = self.store.snapshot(&self.key) {
                             if snap.range_set.covers(want) {
+                                self.prefetch_guards.remove(&idx);
                                 self.active_source = Some(ActiveSource::File {
                                     cursor: want.start,
                                     end: want.end,
@@ -437,6 +446,7 @@ impl Reader {
                     }
 
                     let sub = self.activate_network_source(range).await?;
+                    self.prefetch_guards.remove(&idx);
                     self.active_source = Some(ActiveSource::Network(Box::new(sub)));
                     self.trigger_prefetch(self.plan_index);
                 }

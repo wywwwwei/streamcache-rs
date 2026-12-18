@@ -787,6 +787,73 @@ video.m3u8\n";
         ));
     }
 
+    #[tokio::test]
+    async fn reader_drop_cancels_prefetch_and_allows_delete_all() {
+        let tmp = TempDir::new().unwrap();
+        let transport = MockTransport::new(64);
+        let payload = vec![0xABu8; 4096];
+        let url_str = "https://cdn.example.com/slow_prefetch.mp4";
+        let url = Url::parse(url_str).unwrap();
+
+        // Seed first 256 bytes quickly
+        transport.insert(url_str, payload.clone(), "video/mp4");
+        let cfg = Config::new(tmp.path().to_path_buf());
+        let engine = CacheEngine::new(cfg, Some(transport.clone())).unwrap();
+        let mut seed = engine
+            .open_reader(DataRequest {
+                url: url.clone(),
+                range: RequestedRange::From {
+                    start: 0,
+                    end: Some(255),
+                },
+                headers: HeaderMap::new(),
+            })
+            .unwrap();
+        seed.prepare().await.unwrap();
+        while seed.next_chunk().await.unwrap().is_some() {}
+        drop(seed);
+        assert_eq!(engine.store().total_cache_bytes(), 256);
+
+        // Replace resource with slow-chunking variant so prefetch stays in-flight
+        transport.insert_custom(
+            url_str,
+            MockResource {
+                data: payload,
+                content_type: "video/mp4".into(),
+                final_url: None,
+                ignore_range: false,
+                omit_total_in_cr: false,
+                early_eof_at: None,
+                chunk_delay_ms: 50,
+                drop_without_complete: false,
+            },
+        );
+
+        // Open full range -> plans [File(0..=255), Network(256..=4095)]
+        let mut reader = engine
+            .open_reader(DataRequest {
+                url: url.clone(),
+                range: RequestedRange::Full,
+                headers: HeaderMap::new(),
+            })
+            .unwrap();
+        reader.prepare().await.unwrap();
+        // Reading first chunk from File triggers background prefetch of Network(256..=4095)
+        let first = reader.next_chunk().await.unwrap().unwrap();
+        assert_eq!(first.len(), 256);
+        assert_eq!(transport.request_count.load(Ordering::SeqCst), 2);
+
+        // Drop reader before advancing to Network(256..=4095); PrefetchGuard must cancel it
+        drop(reader);
+
+        // Give the cancelled tokio task a brief moment to drop WorkingGuard
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+        // delete_all_caches must cleanly remove the unit (no leaked WorkingGuard)
+        engine.delete_all_caches().unwrap();
+        assert_eq!(engine.store().total_cache_bytes(), 0);
+    }
+
     proptest! {
         #[test]
         fn byte_range_slice_invariants(start in 0u64..1000, len in 1u64..500) {
