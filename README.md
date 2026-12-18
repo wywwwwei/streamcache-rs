@@ -144,10 +144,10 @@ Three-way comparison against [ChangbaDevs/KTVHTTPCache](https://github.com/Chang
 
 | Scenario | Metric (Median) | `streamcache-rs` | `KTVHTTPCache` | Direct `AVPlayer` | Takeaway |
 |---|---|---:|---:|---:|---|
-| **`cold-mp4-15mb`** | TTFB / Seek | **406 ms / 1349 ms** | 433 ms / 1642 ms | 340 ms / 1578 ms | Cold seek **17.8% faster** than `KTVHTTPCache` & **14.5% faster** than direct |
-| **`rapid-seek-mp4`** *(6x scrub)* | Avg Seek | **1106 ms** | 1247 ms | 1259 ms | Fastest in every round (**11.3% faster** than `KTVHTTPCache`) |
-| **`warm-hls-vod`** | TTFB / Seek | **109 ms / 100 ms** | 109 ms / 104 ms | 1291 ms / 4977 ms | **11.9x** faster startup & **50.0x** faster seek vs. direct |
-| **`preload-hls-vod`** | TTFB / Seek | **114 ms / 118 ms** | 1294 ms / 4534 ms | 1279 ms / 4958 ms | **11.4x** faster startup & **38.4x** faster seek (`KTVHTTPCache` lacks HLS preload) |
+| **`cold-mp4-15mb`** | TTFB / Seek | **410 ms / 1020 ms** | 424 ms / 1668 ms | 336 ms / 1558 ms | Cold seek **38.8% faster** than `KTVHTTPCache` & **34.5% faster** than direct |
+| **`rapid-seek-mp4`** *(6x cold scrub)* | Avg Seek | **967 ms** | 1354 ms | 1270 ms | **28.6% faster** than `KTVHTTPCache` & **23.9% faster** than direct |
+| **`warm-hls-vod`** | TTFB / Seek | **114 ms / 97 ms** | 109 ms / 109 ms | 1301 ms / 4986 ms | **11.4x** faster startup & **51.4x** faster seek vs. direct |
+| **`preload-hls-vod`** | TTFB / Seek | **107 ms / 116 ms** | 1299 ms / 4523 ms | 1291 ms / 4964 ms | **12.2x** faster startup & **39.1x** faster seek (`KTVHTTPCache` lacks HLS preload) |
 | **`concurrent-same-url`** *(3×2 MiB)* | Disk / Origin Traffic | **2.00 MiB (1×)** | 6.00 MiB (3×) | 0 / 6.00 MiB (3×) | Single-flight saves **66.7%** origin bandwidth & duplicate disk writes |
 
 **Key Takeaways:**

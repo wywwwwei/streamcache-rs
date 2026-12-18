@@ -144,10 +144,10 @@ exoPlayer.play()
 
 | 场景 | 指标（中位数） | `streamcache-rs` | `KTVHTTPCache` | 原生 `AVPlayer` | 结论 |
 |---|---|---:|---:|---:|---|
-| **`cold-mp4-15mb`** | TTFB / Seek | **406 ms / 1349 ms** | 433 ms / 1642 ms | 340 ms / 1578 ms | 冷 Seek 比 `KTVHTTPCache` 快 **17.8%**，反超直连 **14.5%** |
-| **`rapid-seek-mp4`** *(6 次密集拖动)* | Seek 均值 | **1106 ms** | 1247 ms | 1259 ms | 三轮全胜，比 `KTVHTTPCache` 快 **11.3%** |
-| **`warm-hls-vod`** | TTFB / Seek | **109 ms / 100 ms** | 109 ms / 104 ms | 1291 ms / 4977 ms | 对比直连起播快 **11.9x**、Seek 快 **50.0x** |
-| **`preload-hls-vod`** | TTFB / Seek | **114 ms / 118 ms** | 1294 ms / 4534 ms | 1279 ms / 4958 ms | 起播快 **11.4x**、Seek 快 **38.4x**（`KTVHTTPCache` 无 HLS 预加载） |
+| **`cold-mp4-15mb`** | TTFB / Seek | **410 ms / 1020 ms** | 424 ms / 1668 ms | 336 ms / 1558 ms | 冷 Seek 比 `KTVHTTPCache` 快 **38.8%**，反超直连 **34.5%** |
+| **`rapid-seek-mp4`** *(6 次冷拖动)* | Seek 均值 | **967 ms** | 1354 ms | 1270 ms | 比 `KTVHTTPCache` 快 **28.6%**，反超直连 **23.9%** |
+| **`warm-hls-vod`** | TTFB / Seek | **114 ms / 97 ms** | 109 ms / 109 ms | 1301 ms / 4986 ms | 对比直连起播快 **11.4x**、Seek 快 **51.4x** |
+| **`preload-hls-vod`** | TTFB / Seek | **107 ms / 116 ms** | 1299 ms / 4523 ms | 1291 ms / 4964 ms | 起播快 **12.2x**、Seek 快 **39.1x**（`KTVHTTPCache` 无 HLS 预加载） |
 | **`concurrent-same-url`** *(3×2 MiB)* | 落盘 / 回源量 | **2.00 MiB (1×)** | 6.00 MiB (3×) | 0 / 6.00 MiB (3×) | Single-flight 省掉 **66.7%** 回源带宽与重复写盘 |
 
 **核心亮点：**

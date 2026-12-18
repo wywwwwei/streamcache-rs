@@ -171,12 +171,35 @@ impl CacheEngine {
 
     pub fn delete_cache_by_url(&self, url: &Url) -> Result<(), StreamCacheError> {
         let (_, key) = self.config.cache_key_for_url(url);
-        self.coordinator.cancel_background_jobs_for(&key);
+        let cancelled = self.coordinator.cancel_background_jobs_for(&key);
+        if cancelled > 0 && can_block_briefly() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            while self.store.is_unit_working(&key) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         self.store.delete_url(&key)
     }
 
     pub fn delete_all_caches(&self) -> Result<(), StreamCacheError> {
-        self.coordinator.cancel_background_jobs();
+        let cancelled = self.coordinator.cancel_background_jobs();
+        if cancelled > 0 && can_block_briefly() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            while self.store.active_working_units() > 0 && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        self.store.delete_all()
+    }
+
+    pub async fn delete_all_caches_async(&self) -> Result<(), StreamCacheError> {
+        let cancelled = self.coordinator.cancel_background_jobs();
+        if cancelled > 0 {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(100);
+            while self.store.active_working_units() > 0 && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        }
         self.store.delete_all()
     }
 
@@ -194,5 +217,14 @@ impl CacheEngine {
 
     pub fn on_foreground(&self) {
         let _ = self.store.flush_due(now_ms(), false);
+    }
+}
+
+/// Returns `false` only when called directly on a single-threaded Tokio runtime
+/// where `std::thread::sleep` would starve the cancelled background task itself.
+fn can_block_briefly() -> bool {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) => h.runtime_flavor() != tokio::runtime::RuntimeFlavor::CurrentThread,
+        Err(_) => true,
     }
 }

@@ -1092,6 +1092,23 @@ impl CacheStore {
             .collect()
     }
 
+    /// Number of units currently pinned by at least one `WorkingGuard`.
+    pub fn active_working_units(&self) -> usize {
+        self.units
+            .read()
+            .values()
+            .filter(|u| u.working_count > 0)
+            .count()
+    }
+
+    /// Returns `true` if `key` is currently pinned by at least one `WorkingGuard`.
+    pub fn is_unit_working(&self, key: &str) -> bool {
+        self.units
+            .read()
+            .get(key)
+            .is_some_and(|u| u.working_count > 0)
+    }
+
     /// Delete a cached unit by key. Returns `Err(StreamCacheError::Busy)` if active.
     pub fn delete_url(&self, key: &str) -> Result<(), StreamCacheError> {
         {
