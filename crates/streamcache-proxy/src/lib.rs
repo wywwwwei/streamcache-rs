@@ -403,7 +403,7 @@ async fn handle_hls_request(
     started: Instant,
 ) -> Response<ProxyBody> {
     let playlist = match engine
-        .fetch_hls_playlist_cancellable(url.clone(), headers, server_cancel)
+        .fetch_hls_playlist_cancellable(url.clone(), headers.clone(), server_cancel.clone())
         .await
     {
         Ok(p) => p,
@@ -412,6 +412,52 @@ async fn handle_hls_request(
             return map_error_response(&e);
         }
     };
+
+    // Speculatively prefetch first VOD segments (or first variant playlist for Master)
+    // so AVPlayer hits in-flight single-flight or already-cached segments immediately.
+    if method == Method::GET && engine.config().hls.prefetch_segments > 0 {
+        if let Ok(parsed) = streamcache_core::parse_playlist(&playlist.content, &playlist.final_url)
+        {
+            match parsed.kind {
+                streamcache_core::HlsPlaylistKind::VodMedia => {
+                    let count = engine.config().hls.prefetch_segments as usize;
+                    let mut targets: Vec<Url> = parsed.auxiliary_uris.into_iter().take(2).collect();
+                    targets.extend(parsed.uris.into_iter().take(count));
+                    if !targets.is_empty() {
+                        engine.prefetch_hls_segments(&targets, &headers);
+                    }
+                }
+                streamcache_core::HlsPlaylistKind::Master => {
+                    if let Some(first_variant) = parsed.uris.into_iter().next() {
+                        let eng = Arc::clone(&engine);
+                        let hdrs = headers.clone();
+                        let cancel = server_cancel.clone();
+                        tokio::spawn(async move {
+                            if let Ok(vp) = eng
+                                .fetch_hls_playlist_cancellable(first_variant, hdrs.clone(), cancel)
+                                .await
+                            {
+                                if let Ok(vparsed) =
+                                    streamcache_core::parse_playlist(&vp.content, &vp.final_url)
+                                {
+                                    if vparsed.kind == streamcache_core::HlsPlaylistKind::VodMedia {
+                                        let count = eng.config().hls.prefetch_segments as usize;
+                                        let mut targets: Vec<Url> =
+                                            vparsed.auxiliary_uris.into_iter().take(2).collect();
+                                        targets.extend(vparsed.uris.into_iter().take(count));
+                                        if !targets.is_empty() {
+                                            eng.prefetch_hls_segments(&targets, &hdrs);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+                streamcache_core::HlsPlaylistKind::LiveMedia => {}
+            }
+        }
+    }
 
     let rewritten = match rewrite_playlist(&playlist.content, &playlist.final_url, |u| {
         proxy_url(&info.base_url, &info.session_token, u)

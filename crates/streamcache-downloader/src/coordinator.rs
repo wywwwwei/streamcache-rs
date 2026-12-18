@@ -71,14 +71,43 @@ pub enum JobSubscription {
     },
 }
 
+impl JobSubscription {
+    /// Detach a `Live` subscription so a bounded widened upstream fetch can finish
+    /// writing its remaining tail to disk in the background after the client's exact
+    /// requested bytes have already been delivered.
+    pub fn detach_to_background(&mut self) {
+        if let Self::Live { _cancel_guard, .. } = self {
+            _cancel_guard.detach_to_background();
+        }
+    }
+}
+
 /// Drops a subscriber reference; if all subscribers drop on a non-background job,
 /// cancels the underlying upstream transport.
 pub struct SubscriberGuard {
     state: Arc<JobShared>,
+    detached: bool,
+}
+
+impl SubscriberGuard {
+    pub fn detach_to_background(&mut self) {
+        if self.detached {
+            return;
+        }
+        self.detached = true;
+        let mut inner = self.state.inner.lock();
+        inner.subscribers = inner.subscribers.saturating_sub(1);
+        if inner.subscribers == 0 {
+            inner.background = true;
+        }
+    }
 }
 
 impl Drop for SubscriberGuard {
     fn drop(&mut self) {
+        if self.detached {
+            return;
+        }
         let mut inner = self.state.inner.lock();
         inner.subscribers = inner.subscribers.saturating_sub(1);
         if inner.subscribers == 0 && !inner.background {
@@ -157,7 +186,9 @@ impl DownloadCoordinator {
             range_kind: spec.range.into(),
         };
 
-        let (job, rx_opt) = {
+        const MAX_COVERING_COALESCE_BYTES: u64 = 2 * 1024 * 1024;
+
+        let (job, rx_opt, covering_want) = {
             let mut flights = self.flights.lock();
             if let Some(existing) = flights
                 .get(&fkey)
@@ -176,16 +207,45 @@ impl DownloadCoordinator {
                     let (tx, rx) = mpsc::channel(16);
                     inner.live_txs.push(tx);
                     inner.subscribers += 1;
-                    (Arc::clone(existing), Some(rx))
+                    (Arc::clone(existing), Some(rx), None)
                 } else {
                     inner.subscribers += 1;
-                    (Arc::clone(existing), None)
+                    (Arc::clone(existing), None, None)
+                }
+            } else if let (true, NetworkRange::Closed(want)) = (spec.persist, spec.range) {
+                // Check if an in-flight bounded fetch already covers `want` (e.g. a widened
+                // probe/seek window downloading adjacent 64 KiB ranges in a single RTT).
+                let covering = flights.iter().find_map(|(k, j)| {
+                    if k.cache_key != spec.cache_key || j.shared.cancel.is_cancelled() {
+                        return None;
+                    }
+                    if let RangeKey::Closed(s, e) = k.range_kind {
+                        let span = e.saturating_sub(s).saturating_add(1);
+                        if s <= want.start && e >= want.end && span <= MAX_COVERING_COALESCE_BYTES {
+                            return Some(Arc::clone(j));
+                        }
+                    }
+                    None
+                });
+                if let Some(existing) = covering {
+                    tracing::debug!(
+                        key = %&spec.cache_key[..spec.cache_key.len().min(12)],
+                        want = ?want,
+                        "coalesced onto covering bounded flight"
+                    );
+                    (existing, None, Some(want))
+                } else {
+                    let (tx, rx) = mpsc::channel(16);
+                    let job =
+                        self.spawn_job(fkey.clone(), transport, spec.clone(), false, Some(tx));
+                    flights.insert(fkey, Arc::clone(&job));
+                    (job, Some(rx), None)
                 }
             } else {
                 let (tx, rx) = mpsc::channel(16);
                 let job = self.spawn_job(fkey.clone(), transport, spec.clone(), false, Some(tx));
                 flights.insert(fkey, Arc::clone(&job));
-                (job, Some(rx))
+                (job, Some(rx), None)
             }
         };
 
@@ -197,7 +257,12 @@ impl DownloadCoordinator {
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    let _guard = SubscriberGuard { state: Arc::clone(&job.shared) };
+                    if covering_want.is_none() {
+                        let _guard = SubscriberGuard {
+                            state: Arc::clone(&job.shared),
+                            detached: false,
+                        };
+                    }
                     return Err(StreamCacheError::UpstreamCancelled);
                 }
                 _ = notified => {}
@@ -211,9 +276,30 @@ impl DownloadCoordinator {
                 rx,
                 _cancel_guard: SubscriberGuard {
                     state: Arc::clone(&job.shared),
+                    detached: false,
                 },
             }),
             None => {
+                if let Some(want) = covering_want {
+                    let range = if let Some(total) = validated.total_length {
+                        if total == 0 || want.start >= total {
+                            return Err(StreamCacheError::RangeUnsatisfiable { total });
+                        }
+                        ByteRange {
+                            start: want.start,
+                            end: want.end.min(total - 1),
+                        }
+                    } else {
+                        want
+                    };
+                    return Ok(JobSubscription::WaitCached {
+                        validated,
+                        final_url,
+                        done_rx: job.done_rx.clone(),
+                        cache_key: spec.cache_key,
+                        range,
+                    });
+                }
                 // Attached mid-flight: decrement subscriber ref now and wait for disk commit
                 {
                     let mut inner = job.shared.inner.lock();
@@ -274,6 +360,30 @@ impl DownloadCoordinator {
         Some(guard)
     }
 
+    /// Start a detached background prefetch job (e.g. HLS initial segment prefetch).
+    /// Remains cancellable via `cancel_background_jobs()` / `cancel_background_jobs_for()`.
+    pub fn prefetch_detached(self: &Arc<Self>, transport: Arc<dyn Transport>, spec: JobSpec) {
+        let fkey = FlightKey {
+            cache_key: spec.cache_key.clone(),
+            range_kind: spec.range.into(),
+        };
+        let mut flights = self.flights.lock();
+        if flights
+            .get(&fkey)
+            .is_some_and(|j| !j.shared.cancel.is_cancelled())
+        {
+            return;
+        }
+        let job = self.spawn_job(fkey.clone(), transport, spec.clone(), true, None);
+        job.shared.inner.lock().prefetch_refs = 0;
+        tracing::debug!(
+            key = %&spec.cache_key[..spec.cache_key.len().min(12)],
+            range = ?spec.range,
+            "detached background prefetch job started"
+        );
+        flights.insert(fkey, job);
+    }
+
     /// Cancel all purely background prefetch jobs (`background == true && subscribers == 0`).
     /// Returns the number of jobs cancelled.
     pub fn cancel_background_jobs(&self) -> usize {
@@ -315,6 +425,23 @@ impl DownloadCoordinator {
             );
         }
         cancelled
+    }
+
+    /// Returns `true` if a non-cancelled bounded in-flight job already covers `want`.
+    pub fn has_covering_flight(&self, cache_key: &str, want: ByteRange) -> bool {
+        const MAX_COVERING_COALESCE_BYTES: u64 = 2 * 1024 * 1024;
+        let flights = self.flights.lock();
+        flights.iter().any(|(k, j)| {
+            if k.cache_key != cache_key || j.shared.cancel.is_cancelled() {
+                return false;
+            }
+            if let RangeKey::Closed(s, e) = k.range_kind {
+                let span = e.saturating_sub(s).saturating_add(1);
+                s <= want.start && e >= want.end && span <= MAX_COVERING_COALESCE_BYTES
+            } else {
+                false
+            }
+        })
     }
 
     fn spawn_job(

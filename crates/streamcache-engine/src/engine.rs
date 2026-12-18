@@ -137,6 +137,38 @@ impl CacheEngine {
         self.store.cache_item(&key)
     }
 
+    /// Speculatively prefetch uncached HLS media segments via single-flight coordinator.
+    pub fn prefetch_hls_segments(&self, urls: &[Url], headers: &HeaderMap) {
+        let Some(transport) = self.transport.read().clone() else {
+            return;
+        };
+        for url in urls {
+            let (canonical, key) = self.config.cache_key_for_url(url);
+            if let Some(snap) = self.store.snapshot(&key) {
+                if let Some(total) = snap.total_length {
+                    if total == 0
+                        || snap.range_set.covers(streamcache_core::ByteRange {
+                            start: 0,
+                            end: total - 1,
+                        })
+                    {
+                        continue;
+                    }
+                }
+            }
+            let spec = streamcache_downloader::JobSpec {
+                cache_key: key,
+                canonical_url: canonical,
+                request_url: url.clone(),
+                range: streamcache_core::NetworkRange::Full,
+                headers: headers.clone(),
+                persist: true,
+            };
+            self.coordinator
+                .prefetch_detached(Arc::clone(&transport), spec);
+        }
+    }
+
     pub fn delete_cache_by_url(&self, url: &Url) -> Result<(), StreamCacheError> {
         let (_, key) = self.config.cache_key_for_url(url);
         self.coordinator.cancel_background_jobs_for(&key);

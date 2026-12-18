@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use streamcache_core::{
     now_ms, ByteRange, CacheItem, Config, HeaderMap, RangeSet, SegmentItem, StreamCacheError,
     UnitMeta, STORED_RESPONSE_HEADERS, UNIT_META_SCHEMA_VERSION,
@@ -15,6 +15,130 @@ use url::Url;
 
 /// Default chunk size for `FileSource` reads (256 KiB).
 pub const FILE_READ_CHUNK_SIZE: usize = 256 * 1024;
+
+const MAX_FD_CACHE_ENTRIES: usize = 32;
+
+struct HotBlockCache {
+    max_bytes: usize,
+    current_bytes: usize,
+    tick: u64,
+    entries: HashMap<(String, u64, u64), (Bytes, u64)>,
+}
+
+impl HotBlockCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            current_bytes: 0,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &str, range: ByteRange) -> Option<Bytes> {
+        if self.max_bytes == 0 || self.entries.is_empty() {
+            return None;
+        }
+        // Lookup using owned key only when cache is non-empty
+        let lookup = (key.to_string(), range.start, range.end);
+        if let Some((bytes, last_used)) = self.entries.get_mut(&lookup) {
+            self.tick = self.tick.wrapping_add(1);
+            *last_used = self.tick;
+            return Some(bytes.clone());
+        }
+        None
+    }
+
+    fn insert(&mut self, key: String, range: ByteRange, data: Bytes) {
+        let len = data.len();
+        if self.max_bytes == 0 || len == 0 || len > FILE_READ_CHUNK_SIZE || len > self.max_bytes {
+            return;
+        }
+        let k = (key, range.start, range.end);
+        if let Some((old, _)) = self.entries.remove(&k) {
+            self.current_bytes = self.current_bytes.saturating_sub(old.len());
+        }
+        while self.current_bytes.saturating_add(len) > self.max_bytes {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(ek, _)| ek.clone())
+            else {
+                break;
+            };
+            if let Some((removed, _)) = self.entries.remove(&oldest_key) {
+                self.current_bytes = self.current_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.current_bytes += len;
+        self.entries.insert(k, (data, self.tick));
+    }
+
+    fn invalidate_unit(&mut self, key: &str) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|(k, _, _), (b, _)| {
+            if k == key {
+                removed_bytes += b.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.current_bytes = self.current_bytes.saturating_sub(removed_bytes);
+    }
+}
+
+struct FdCache {
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<PathBuf, (Arc<File>, u64)>,
+}
+
+impl FdCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get_or_open(&mut self, path: &Path) -> std::io::Result<Arc<File>> {
+        if let Some((f, ts)) = self.entries.get_mut(path) {
+            self.tick = self.tick.wrapping_add(1);
+            *ts = self.tick;
+            return Ok(Arc::clone(f));
+        }
+        let file = Arc::new(File::open(path)?);
+        if self.entries.len() >= self.max_entries {
+            if let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(p, _)| p.clone())
+            {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.entries
+            .insert(path.to_path_buf(), (Arc::clone(&file), self.tick));
+        Ok(file)
+    }
+
+    fn invalidate_path(&mut self, path: &Path) {
+        self.entries.remove(path);
+    }
+
+    fn invalidate_unit_dir(&mut self, unit_dir: &Path) {
+        self.entries.retain(|p, _| !p.starts_with(unit_dir));
+    }
+}
 
 #[derive(Debug)]
 struct UnitEntry {
@@ -167,6 +291,8 @@ pub struct CacheStore {
     next_lease_id: AtomicU64,
     flush_count: AtomicU64,
     units: RwLock<BTreeMap<String, UnitEntry>>,
+    hot_cache: Mutex<HotBlockCache>,
+    fd_cache: Mutex<FdCache>,
 }
 
 impl CacheStore {
@@ -256,6 +382,8 @@ impl CacheStore {
             next_lease_id: AtomicU64::new(1),
             flush_count: AtomicU64::new(0),
             units: RwLock::new(loaded),
+            hot_cache: Mutex::new(HotBlockCache::new(config.memory_cache_bytes)),
+            fd_cache: Mutex::new(FdCache::new(MAX_FD_CACHE_ENTRIES)),
         }))
     }
 
@@ -591,6 +719,10 @@ impl CacheStore {
             );
         }
         for key in to_delete_dirs {
+            self.hot_cache.lock().invalidate_unit(&key);
+            self.fd_cache
+                .lock()
+                .invalidate_unit_dir(&self.units_dir.join(&key));
             let _ = remove_unit_files(&self.units_dir, &key);
         }
         Ok(())
@@ -698,8 +830,11 @@ impl CacheStore {
                 .collect::<Vec<_>>()
         };
 
+        self.hot_cache.lock().invalidate_unit(key);
         for old_file in files_to_unlink {
-            let _ = fs::remove_file(unit_dir.join(old_file));
+            let old_path = unit_dir.join(old_file);
+            self.fd_cache.lock().invalidate_path(&old_path);
+            let _ = fs::remove_file(&old_path);
         }
 
         tracing::debug!(
@@ -761,8 +896,13 @@ impl CacheStore {
         self.flush_due(now_ms(), true)
     }
 
-    /// Read a byte range from cached files on disk (`pread`).
+    /// Read a byte range from cached files on disk (`pread`), with in-memory hot-block
+    /// LRU and open file descriptor reuse.
     pub fn read_range_sync(&self, key: &str, range: ByteRange) -> Result<Bytes, StreamCacheError> {
+        if let Some(hit) = self.hot_cache.lock().get(key, range) {
+            return Ok(hit);
+        }
+
         let (complete_file, segments) = {
             let units = self.units.read();
             let entry = units
@@ -779,9 +919,13 @@ impl CacheStore {
 
         // Prefer validated complete file if available
         if let Some(cf_path) = complete_file {
-            if let Ok(file) = File::open(&cf_path) {
+            if let Ok(file) = self.fd_cache.lock().get_or_open(&cf_path) {
                 if read_exact_at(&file, range.start, &mut buf).is_ok() {
-                    return Ok(Bytes::from(buf));
+                    let out = Bytes::from(buf);
+                    self.hot_cache
+                        .lock()
+                        .insert(key.to_string(), range, out.clone());
+                    return Ok(out);
                 }
             }
         }
@@ -812,7 +956,8 @@ impl CacheStore {
                 .checked_add(cursor - seg.offset)
                 .ok_or_else(|| StreamCacheError::CorruptCache("file_offset overflow".into()))?;
 
-            let file = File::open(unit_dir.join(&seg.file))?;
+            let seg_path = unit_dir.join(&seg.file);
+            let file = self.fd_cache.lock().get_or_open(&seg_path)?;
             read_exact_at(
                 &file,
                 file_offset,
@@ -823,15 +968,23 @@ impl CacheStore {
             cursor = chunk_end.saturating_add(1);
         }
 
-        Ok(Bytes::from(buf))
+        let out = Bytes::from(buf);
+        self.hot_cache
+            .lock()
+            .insert(key.to_string(), range, out.clone());
+        Ok(out)
     }
 
-    /// Async wrapper over `read_range_sync` using `spawn_blocking`.
+    /// Async wrapper over `read_range_sync`: serves hot-cache hits inline without
+    /// `spawn_blocking`, falling back to `spawn_blocking` for disk reads.
     pub async fn read_range(
         self: &Arc<Self>,
         key: String,
         range: ByteRange,
     ) -> Result<Bytes, StreamCacheError> {
+        if let Some(hit) = self.hot_cache.lock().get(&key, range) {
+            return Ok(hit);
+        }
         let store = Arc::clone(self);
         tokio::task::spawn_blocking(move || store.read_range_sync(&key, range))
             .await
@@ -952,6 +1105,10 @@ impl CacheStore {
             }
             units.remove(key);
         }
+        self.hot_cache.lock().invalidate_unit(key);
+        self.fd_cache
+            .lock()
+            .invalidate_unit_dir(&self.units_dir.join(key));
         remove_unit_files(&self.units_dir, key)?;
         Ok(())
     }
@@ -970,6 +1127,15 @@ impl CacheStore {
             }
             idle
         };
+
+        if !keys_to_remove.is_empty() {
+            let mut hot = self.hot_cache.lock();
+            let mut fds = self.fd_cache.lock();
+            for k in &keys_to_remove {
+                hot.invalidate_unit(k);
+                fds.invalidate_unit_dir(&self.units_dir.join(k));
+            }
+        }
 
         for k in keys_to_remove {
             let _ = remove_unit_files(&self.units_dir, &k);

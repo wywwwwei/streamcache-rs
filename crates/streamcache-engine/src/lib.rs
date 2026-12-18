@@ -795,9 +795,10 @@ video.m3u8\n";
         let url_str = "https://cdn.example.com/slow_prefetch.mp4";
         let url = Url::parse(url_str).unwrap();
 
-        // Seed first 256 bytes quickly
+        // Seed first 256 bytes quickly (disable range widening for exact 256B seed)
         transport.insert(url_str, payload.clone(), "video/mp4");
-        let cfg = Config::new(tmp.path().to_path_buf());
+        let mut cfg = Config::new(tmp.path().to_path_buf());
+        cfg.min_fetch_window_bytes = 0;
         let engine = CacheEngine::new(cfg, Some(transport.clone())).unwrap();
         let mut seed = engine
             .open_reader(DataRequest {
@@ -852,6 +853,65 @@ video.m3u8\n";
         // delete_all_caches must cleanly remove the unit (no leaked WorkingGuard)
         engine.delete_all_caches().unwrap();
         assert_eq!(engine.store().total_cache_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn min_fetch_window_widens_probe_and_coalesces_adjacent_seek() {
+        let tmp = TempDir::new().unwrap();
+        let transport = MockTransport::new(16 * 1024);
+        let payload: Vec<u8> = (0..(1024 * 1024)).map(|i| (i % 251) as u8).collect();
+        let url_str = "https://cdn.example.com/probe_widen.mp4";
+        let url = Url::parse(url_str).unwrap();
+        transport.insert(url_str, payload.clone(), "video/mp4");
+
+        let cfg = Config::new(tmp.path().to_path_buf());
+        assert_eq!(cfg.min_fetch_window_bytes, 512 * 1024);
+        let engine = CacheEngine::new(cfg, Some(transport.clone())).unwrap();
+
+        // 1. AVPlayer-style bytes=0-1 probe must return exact 2 bytes & Content-Range 0-1/1048576
+        let mut probe = engine
+            .open_reader(DataRequest {
+                url: url.clone(),
+                range: RequestedRange::From {
+                    start: 0,
+                    end: Some(1),
+                },
+                headers: HeaderMap::new(),
+            })
+            .unwrap();
+        let prep = probe.prepare().await.unwrap();
+        assert_eq!(prep.status, 206);
+        assert_eq!(prep.content_length, Some(2));
+        assert_eq!(
+            prep.content_range.unwrap().range,
+            ByteRange { start: 0, end: 1 }
+        );
+        let mut got = Vec::new();
+        while let Some(chunk) = probe.next_chunk().await.unwrap() {
+            got.extend_from_slice(&chunk);
+        }
+        assert_eq!(got, &payload[0..=1]);
+        drop(probe);
+
+        // 2. Immediately request adjacent 64 KiB range inside the 512 KiB widened window:
+        //    must coalesce or hit cache with ZERO additional upstream requests!
+        let mut next_req = engine
+            .open_reader(DataRequest {
+                url: url.clone(),
+                range: RequestedRange::From {
+                    start: 65536,
+                    end: Some(131071),
+                },
+                headers: HeaderMap::new(),
+            })
+            .unwrap();
+        next_req.prepare().await.unwrap();
+        let mut got2 = Vec::new();
+        while let Some(chunk) = next_req.next_chunk().await.unwrap() {
+            got2.extend_from_slice(&chunk);
+        }
+        assert_eq!(got2, &payload[65536..=131071]);
+        assert_eq!(transport.request_count.load(Ordering::SeqCst), 1);
     }
 
     proptest! {

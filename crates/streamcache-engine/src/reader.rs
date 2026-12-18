@@ -50,16 +50,27 @@ pub struct Reader {
     plans: Vec<SourcePlan>,
     plan_index: usize,
     prepared: Option<PreparedResponse>,
-    pending_subs: BTreeMap<usize, JobSubscription>,
+    pending_subs: BTreeMap<usize, PendingSub>,
     prefetch_guards: BTreeMap<usize, PrefetchGuard>,
     active_source: Option<ActiveSource>,
     bytes_read: u64,
     cache_hit_bytes: u64,
 }
 
+struct PendingSub {
+    sub: JobSubscription,
+    deliver_limit: Option<u64>,
+}
+
 enum ActiveSource {
-    File { cursor: u64, end: u64 },
-    Network(Box<JobSubscription>),
+    File {
+        cursor: u64,
+        end: u64,
+    },
+    Network {
+        sub: Box<JobSubscription>,
+        remaining: Option<u64>,
+    },
 }
 
 impl Reader {
@@ -110,25 +121,78 @@ impl Reader {
         self.plans.len()
     }
 
+    fn widen_network_range(&self, range: NetworkRange) -> (NetworkRange, Option<u64>) {
+        let min_win = self.config.min_fetch_window_bytes;
+        if min_win == 0 {
+            return (range, None);
+        }
+        let NetworkRange::Closed(orig) = range else {
+            return (range, None);
+        };
+        if orig.len() >= min_win {
+            return (range, None);
+        }
+        // If an in-flight bounded job already covers `orig`, don't widen past its end
+        // so `DownloadCoordinator::submit` can coalesce with 0 extra upstream requests.
+        if self.coordinator.has_covering_flight(&self.key, orig) {
+            return (range, None);
+        }
+        let mut widened_end = orig.start.saturating_add(min_win - 1);
+        if let Some(snap) = self.store.snapshot(&self.key) {
+            if let Some(total) = snap.total_length {
+                if total == 0 {
+                    return (range, None);
+                }
+                widened_end = widened_end.min(total - 1);
+            }
+            // Clamp before the next cached segment so we don't overlap already-cached data
+            for cached in snap.range_set.as_slice() {
+                if cached.start > orig.end {
+                    widened_end = widened_end.min(cached.start - 1);
+                    break;
+                }
+            }
+        }
+        if widened_end <= orig.end {
+            return (range, None);
+        }
+        tracing::debug!(
+            key = %&self.key[..self.key.len().min(12)],
+            orig = ?orig,
+            widened_end = widened_end,
+            "widening small network range to min_fetch_window_bytes"
+        );
+        (
+            NetworkRange::Closed(ByteRange {
+                start: orig.start,
+                end: widened_end,
+            }),
+            Some(orig.len()),
+        )
+    }
+
     async fn activate_network_source(
         &self,
         range: NetworkRange,
-    ) -> Result<JobSubscription, StreamCacheError> {
+    ) -> Result<(JobSubscription, Option<u64>), StreamCacheError> {
         let transport = self
             .transport
             .as_ref()
             .ok_or_else(|| StreamCacheError::Transport("no transport configured".into()))?;
+        let (fetch_range, deliver_limit) = self.widen_network_range(range);
         let spec = JobSpec {
             cache_key: self.key.clone(),
             canonical_url: self.canonical_url.clone(),
             request_url: self.request.url.clone(),
-            range,
+            range: fetch_range,
             headers: self.request.headers.clone(),
             persist: true,
         };
-        self.coordinator
+        let sub = self
+            .coordinator
             .submit(Arc::clone(transport), spec, self.cancel.clone())
-            .await
+            .await?;
+        Ok((sub, deliver_limit))
     }
 
     fn trigger_prefetch(&mut self, from_index: usize) {
@@ -240,7 +304,7 @@ impl Reader {
             _ => unreachable!(),
         };
 
-        let sub = self.activate_network_source(net_range).await?;
+        let (sub, deliver_limit) = self.activate_network_source(net_range).await?;
         let validated = match &sub {
             JobSubscription::Live { validated, .. }
             | JobSubscription::WaitCached { validated, .. } => validated.clone(),
@@ -270,8 +334,13 @@ impl Reader {
             )
         } else {
             // Total still unknown (e.g. 206 bytes X-Y/* or chunked 200)
+            let effective_net_len = match (deliver_limit, validated.stream_len) {
+                (Some(lim), Some(sl)) => Some(lim.min(sl)),
+                (Some(lim), None) => Some(lim),
+                (None, sl) => sl,
+            };
             let total_planned_len = if first_net_idx == 0 {
-                validated.stream_len
+                effective_net_len
             } else {
                 // Sum prefix file bytes + network stream_len if known
                 let prefix_bytes: u64 = self.plans[..first_net_idx]
@@ -281,13 +350,21 @@ impl Reader {
                         SourcePlan::Network { .. } => 0,
                     })
                     .sum();
-                validated.stream_len.map(|l| prefix_bytes.saturating_add(l))
+                effective_net_len.map(|l| prefix_bytes.saturating_add(l))
             };
+            let clamped_cr = validated.content_range.map(|mut cr| {
+                if let Some(lim) = deliver_limit {
+                    if lim > 0 {
+                        cr.range.end = cr.range.end.min(cr.range.start.saturating_add(lim - 1));
+                    }
+                }
+                cr
+            });
             let content_range = if self.request.range.is_partial() {
                 if first_net_idx == 0 {
-                    validated.content_range
+                    clamped_cr
                 } else if let (Some(SourcePlan::File { range: first_r }), Some(cr)) =
-                    (self.plans.first(), validated.content_range)
+                    (self.plans.first(), clamped_cr)
                 {
                     Some(ContentRange {
                         range: ByteRange {
@@ -297,7 +374,7 @@ impl Reader {
                         total: cr.total,
                     })
                 } else {
-                    validated.content_range
+                    clamped_cr
                 }
             } else {
                 None
@@ -318,7 +395,8 @@ impl Reader {
         };
 
         // Store validated subscription so next_chunk() never waits for headers twice!
-        self.pending_subs.insert(first_net_idx, sub);
+        self.pending_subs
+            .insert(first_net_idx, PendingSub { sub, deliver_limit });
         self.prepared = Some(prep.clone());
         Ok(prep)
     }
@@ -358,7 +436,7 @@ impl Reader {
                         return Ok(Some(data));
                     }
                 }
-                Some(ActiveSource::Network(mut sub)) => match sub.as_mut() {
+                Some(ActiveSource::Network { mut sub, remaining }) => match sub.as_mut() {
                     JobSubscription::Live { rx, .. } => {
                         let next = tokio::select! {
                             _ = self.cancel.cancelled() => return Err(StreamCacheError::UpstreamCancelled),
@@ -366,8 +444,33 @@ impl Reader {
                         };
                         match next {
                             Some(Ok(chunk)) => {
+                                if let Some(rem) = remaining {
+                                    if rem == 0 {
+                                        sub.detach_to_background();
+                                        self.trigger_prefetch(self.plan_index);
+                                        continue;
+                                    }
+                                    if (chunk.len() as u64) >= rem {
+                                        let out = chunk.slice(..rem as usize);
+                                        self.bytes_read += out.len() as u64;
+                                        // Bounded widened tail finishes writing to disk in background
+                                        sub.detach_to_background();
+                                        self.trigger_prefetch(self.plan_index);
+                                        return Ok(Some(out));
+                                    }
+                                    let new_rem = rem - chunk.len() as u64;
+                                    self.bytes_read += chunk.len() as u64;
+                                    self.active_source = Some(ActiveSource::Network {
+                                        sub,
+                                        remaining: Some(new_rem),
+                                    });
+                                    return Ok(Some(chunk));
+                                }
                                 self.bytes_read += chunk.len() as u64;
-                                self.active_source = Some(ActiveSource::Network(sub));
+                                self.active_source = Some(ActiveSource::Network {
+                                    sub,
+                                    remaining: None,
+                                });
                                 return Ok(Some(chunk));
                             }
                             Some(Err(e)) => return Err(e),
@@ -395,9 +498,17 @@ impl Reader {
                                 }
                             }
                         }
+                        let end = if let Some(rem) = remaining {
+                            if rem == 0 {
+                                continue;
+                            }
+                            range.end.min(range.start.saturating_add(rem - 1))
+                        } else {
+                            range.end
+                        };
                         self.active_source = Some(ActiveSource::File {
                             cursor: range.start,
-                            end: range.end,
+                            end,
                         });
                         continue;
                     }
@@ -424,8 +535,11 @@ impl Reader {
                 }
                 SourcePlan::Network { range } => {
                     // Check if already activated during prepare() (P0-4)
-                    if let Some(sub) = self.pending_subs.remove(&idx) {
-                        self.active_source = Some(ActiveSource::Network(Box::new(sub)));
+                    if let Some(pending) = self.pending_subs.remove(&idx) {
+                        self.active_source = Some(ActiveSource::Network {
+                            sub: Box::new(pending.sub),
+                            remaining: pending.deliver_limit,
+                        });
                         self.trigger_prefetch(self.plan_index);
                         continue;
                     }
@@ -445,9 +559,12 @@ impl Reader {
                         }
                     }
 
-                    let sub = self.activate_network_source(range).await?;
+                    let (sub, deliver_limit) = self.activate_network_source(range).await?;
                     self.prefetch_guards.remove(&idx);
-                    self.active_source = Some(ActiveSource::Network(Box::new(sub)));
+                    self.active_source = Some(ActiveSource::Network {
+                        sub: Box::new(sub),
+                        remaining: deliver_limit,
+                    });
                     self.trigger_prefetch(self.plan_index);
                 }
             }

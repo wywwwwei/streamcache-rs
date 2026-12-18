@@ -120,6 +120,9 @@ pub struct HlsConfig {
     pub preload_all_renditions: bool,
     pub continue_on_error: bool,
     pub max_playlist_bytes: usize,
+    /// Number of initial VOD media segments to speculatively prefetch when a
+    /// media playlist is served (0 disables predictive HLS prefetch).
+    pub prefetch_segments: u8,
 }
 
 impl Default for HlsConfig {
@@ -132,6 +135,7 @@ impl Default for HlsConfig {
             preload_all_renditions: false,
             continue_on_error: false,
             max_playlist_bytes: 8 * 1024 * 1024, // 8 MiB
+            prefetch_segments: 2,
         }
     }
 }
@@ -167,6 +171,14 @@ pub struct Config {
     pub follow_redirects: bool,
     pub metadata_flush_debounce_ms: u64,
     pub max_prefetch_network_sources: u8,
+    /// Minimum upstream fetch window for small closed Range requests (e.g. AVPlayer
+    /// `bytes=0-1` probe or 64 KiB seek probes). Widens upstream fetches up to this
+    /// size while still returning the exact requested bytes to the client.
+    /// Set to `0` to disable range widening.
+    pub min_fetch_window_bytes: u64,
+    /// In-memory LRU hot-block cache budget for frequently read small blocks &
+    /// playlists (0 disables the in-memory layer).
+    pub memory_cache_bytes: usize,
     pub stream_buffer_high_water: usize,
     pub hls: HlsConfig,
     pub extra_request_headers: Vec<(String, String)>,
@@ -199,6 +211,8 @@ impl std::fmt::Debug for Config {
                 "max_prefetch_network_sources",
                 &self.max_prefetch_network_sources,
             )
+            .field("min_fetch_window_bytes", &self.min_fetch_window_bytes)
+            .field("memory_cache_bytes", &self.memory_cache_bytes)
             .field("stream_buffer_high_water", &self.stream_buffer_high_water)
             .field("hls", &self.hls)
             .field("fsync_metadata", &self.fsync_metadata)
@@ -236,6 +250,8 @@ impl Config {
             follow_redirects: true,
             metadata_flush_debounce_ms: 3_000,
             max_prefetch_network_sources: 1,
+            min_fetch_window_bytes: 512 * 1024,
+            memory_cache_bytes: 8 * 1024 * 1024,
             stream_buffer_high_water: 2 * 1024 * 1024,
             hls: HlsConfig::default(),
             extra_request_headers: Vec::new(),
