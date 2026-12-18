@@ -145,6 +145,8 @@ impl DownloadCoordinator {
                 .filter(|j| !j.shared.cancel.is_cancelled())
             {
                 let mut inner = existing.shared.inner.lock();
+                // Foreground subscriber takes ownership so cancelling/seeking stops upstream
+                inner.background = false;
                 tracing::debug!(
                     key = %&spec.cache_key[..spec.cache_key.len().min(12)],
                     range = ?spec.range,

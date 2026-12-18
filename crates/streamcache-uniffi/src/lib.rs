@@ -13,14 +13,13 @@ use streamcache_core::{
 use streamcache_engine::{CacheEngine, DataRequest, LoaderHandle};
 use streamcache_proxy::ProxyServer;
 use tokio::runtime::Runtime;
-use tracing::level_filters::LevelFilter;
 use tracing_subscriber::prelude::*;
-use tracing_subscriber::reload;
+use tracing_subscriber::{reload, EnvFilter};
 use url::Url;
 
 uniffi::setup_scaffolding!();
 
-static LOG_RELOAD_HANDLE: OnceLock<reload::Handle<LevelFilter, tracing_subscriber::Registry>> =
+static LOG_RELOAD_HANDLE: OnceLock<reload::Handle<EnvFilter, tracing_subscriber::Registry>> =
     OnceLock::new();
 
 /// Runtime log verbosity for Rust internals (usable in `--release` mobile builds).
@@ -34,21 +33,22 @@ pub enum LogLevelFfi {
     Trace,
 }
 
-impl From<LogLevelFfi> for LevelFilter {
+impl From<LogLevelFfi> for EnvFilter {
     fn from(level: LogLevelFfi) -> Self {
         match level {
-            LogLevelFfi::Off => LevelFilter::OFF,
-            LogLevelFfi::Error => LevelFilter::ERROR,
-            LogLevelFfi::Warn => LevelFilter::WARN,
-            LogLevelFfi::Info => LevelFilter::INFO,
-            LogLevelFfi::Debug => LevelFilter::DEBUG,
-            LogLevelFfi::Trace => LevelFilter::TRACE,
+            LogLevelFfi::Off => EnvFilter::new("off"),
+            LogLevelFfi::Error => EnvFilter::new("error"),
+            LogLevelFfi::Warn => EnvFilter::new("warn"),
+            LogLevelFfi::Info => EnvFilter::new("info"),
+            // Keep UniFFI's per-chunk FFI call trace at INFO so DEBUG logs stay readable
+            LogLevelFfi::Debug => EnvFilter::new("debug,streamcache_uniffi=info"),
+            LogLevelFfi::Trace => EnvFilter::new("trace"),
         }
     }
 }
 
 fn apply_log_level(level: LogLevelFfi) {
-    let filter: LevelFilter = level.into();
+    let filter: EnvFilter = level.into();
     if let Some(handle) = LOG_RELOAD_HANDLE.get() {
         let _ = handle.reload(filter);
         return;

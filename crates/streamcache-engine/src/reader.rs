@@ -211,14 +211,8 @@ impl Reader {
                 total,
                 &snap.headers,
             );
-            // Only prefetch if there actually ARE network sources in the plan (P1-3)
-            if self
-                .plans
-                .iter()
-                .any(|p| matches!(p, SourcePlan::Network { .. }))
-            {
-                self.trigger_prefetch(0);
-            }
+            // Do NOT prefetch index 0 here: index 0 is started as a foreground job in next_chunk()
+            // so client disconnects/seeks immediately cancel upstream downloads.
             self.prepared = Some(prep.clone());
             return Ok(prep);
         }
