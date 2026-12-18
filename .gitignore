@@ -10,6 +10,8 @@
 bindings/ios/StreamCacheKit/.build/
 bindings/ios/StreamCacheKit/.swiftpm/
 bindings/ios/StreamCacheKit/StreamCacheCore.xcframework/
+bindings/ios/StreamCacheKit/Sources/StreamCacheKit/Generated/
+fixtures/
 bindings/android/**/.gradle/
 bindings/android/**/build/
 demos/ios-demo/.build/

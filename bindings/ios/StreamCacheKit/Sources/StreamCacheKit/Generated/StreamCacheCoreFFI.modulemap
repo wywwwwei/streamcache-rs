@@ -1,4 +1,0 @@
-module StreamCacheCoreFFI {
-    header "StreamCacheCoreFFI.h"
-    export *
-}
