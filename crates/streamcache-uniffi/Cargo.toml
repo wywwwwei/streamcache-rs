@@ -12,6 +12,14 @@ description = "UniFFI bindings exposing streamcache-rs to Swift (iOS/macOS) and 
 crate-type = ["cdylib", "staticlib", "rlib"]
 name = "streamcache_uniffi"
 
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi_bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+bindgen-cli = ["uniffi/cli"]
+
 [dependencies]
 bytes.workspace = true
 streamcache-core.workspace = true

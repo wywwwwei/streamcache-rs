@@ -18,13 +18,13 @@ cargo ndk \
   build --release -p streamcache-uniffi
 
 echo "==> Generating Kotlin UniFFI bindings..."
-cargo build --release -p streamcache-uniffi
+cargo build --release -p streamcache-uniffi --lib
 LIB_EXT="so"
 if [[ "$(uname -s)" == "Darwin" ]]; then
   LIB_EXT="dylib"
 fi
 
-uniffi-bindgen generate \
+cargo run --release -p streamcache-uniffi --features bindgen-cli --bin uniffi-bindgen -- generate \
   --config "${ROOT_DIR}/crates/streamcache-uniffi/uniffi.toml" \
   --library "${ROOT_DIR}/target/release/libstreamcache_uniffi.${LIB_EXT}" \
   --language kotlin \
